@@ -3,9 +3,10 @@
 ## 2.0 → 2.1
 
 Nothing to change: 2.1 only adds things, and the dashboard is off unless
-enabled. If you turn it on, `[dashboard] enabled = true` needs `[ops] port` and
-`[ops] admin_token`. `nexus.toml` rejects the section otherwise, the same way
-it rejects any other incomplete setting.
+enabled. In 2.1.0 and 2.1.1, `[dashboard] enabled = true` also needs `[ops]
+port` and `[ops] admin_token`. In later releases `enabled = true` alone works:
+the ops server defaults to 127.0.0.1:9100, and a login token is generated if
+you set none.
 
 ## 1.9 → 2.0
 

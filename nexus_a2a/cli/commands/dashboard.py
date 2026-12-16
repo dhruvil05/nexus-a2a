@@ -14,11 +14,12 @@ never put in the URL.
 
 from __future__ import annotations
 
+import os
 import webbrowser
+from typing import Any
 
 import click
 
-from nexus_a2a.cli.admin import resolve_ops_url
 from nexus_a2a.cli.context import NexusContext, pass_ctx
 from nexus_a2a.cli.output import console, print_error
 
@@ -28,13 +29,39 @@ def dashboard_url(ops_url: str) -> str:
     return ops_url.rstrip("/") + "/ui/"
 
 
+def resolve_dashboard_ops_url(explicit: str | None, cfg: dict[str, Any]) -> str | None:
+    """
+    Where the ops server serving the dashboard listens.
+
+    --agent, NEXUS_OPS_URL, [ops].url, then [ops].port, then the default
+    (127.0.0.1:9100) when [dashboard] enabled. Never the agent's own URL: the
+    dashboard is not served there.
+    """
+    from nexus_a2a.dashboard.setup import (
+        DEFAULT_DASHBOARD_HOST,
+        DEFAULT_DASHBOARD_PORT,
+    )
+
+    ops = cfg.get("ops", {})
+    if explicit or os.environ.get("NEXUS_OPS_URL") or ops.get("url"):
+        return explicit or os.environ.get("NEXUS_OPS_URL") or ops.get("url")
+    port = os.environ.get("NEXUS_OPS_PORT") or ops.get("port")
+    host = ops.get("host") or DEFAULT_DASHBOARD_HOST
+    if port:
+        return f"http://{host}:{port}"
+    if cfg.get("dashboard", {}).get("enabled") or os.environ.get("NEXUS_DASHBOARD"):
+        return f"http://{host}:{DEFAULT_DASHBOARD_PORT}"
+    return None
+
+
 @click.command("dashboard")
 @click.option(
     "--agent",
     "agent_url",
     default=None,
     metavar="URL",
-    help="Ops server URL. Default: [ops].url, then NEXUS_OPS_URL.",
+    help="Ops server URL. Default: NEXUS_OPS_URL, [ops] url/port, then "
+    "127.0.0.1:9100 when [dashboard] is enabled.",
 )
 @click.option(
     "--no-browser",
@@ -51,11 +78,11 @@ def dashboard(ctx: NexusContext, agent_url: str | None, no_browser: bool) -> Non
       nexus dashboard
       nexus dashboard --agent http://127.0.0.1:9100
     """
-    ops_url = resolve_ops_url(agent_url, ctx.load_config())
+    ops_url = resolve_dashboard_ops_url(agent_url, ctx.load_config())
     if not ops_url:
         print_error(
-            "No ops server address. Pass --agent URL, set NEXUS_OPS_URL, or set "
-            "[ops] url in nexus.toml."
+            "No dashboard configured. Add [dashboard] enabled = true to "
+            "nexus.toml, or pass --agent URL of a running ops server."
         )
         raise SystemExit(1)
 

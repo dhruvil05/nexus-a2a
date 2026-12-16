@@ -7,6 +7,29 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [Unreleased]
+
+Make the dashboard easier to turn on. Only additions: nothing that worked
+before behaves differently.
+
+### Added
+
+- **`[dashboard] enabled = true` is enough on its own.**
+  - Without `[ops] port`, the ops server starts on `127.0.0.1:9100`.
+  - Without an admin token (`[ops] admin_token` or `NEXUS_ADMIN_TOKEN`), one
+    is generated at startup and shown once in the terminal. It is never
+    written to the logs or put in a URL.
+  - Configs that already set `[ops]` keep their values.
+- **`nexus run` prints the dashboard address,** and the login token when it
+  was generated for that run.
+- **`A2AServer(MyAgent, dashboard=True)`** starts the dashboard alongside the
+  agent, with no manual wiring. It takes a `DashboardConfig`, plus
+  `dashboard_port=` and `admin_token=`.
+- **`nexus dashboard`** finds the default port when only
+  `[dashboard] enabled` is set. It no longer falls back to the agent's own
+  URL, where no dashboard is served.
+- A dashboard screenshot in the README.
+
 ## [2.1.1] — 2026-11-14
 
 Fixes for problems found by building a multi-agent app on nexus-a2a. Code
