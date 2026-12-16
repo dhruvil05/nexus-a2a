@@ -145,6 +145,8 @@ from nexus_a2a.transport.webhook import (
 )
 
 if TYPE_CHECKING:
+    from nexus_a2a.core.agent_server import AgentServer
+    from nexus_a2a.dashboard import Dashboard, DashboardConfig
     from nexus_a2a.dashboard.events import EventHub
     from nexus_a2a.storage.task_store import AbstractTaskStore
 
@@ -416,6 +418,13 @@ class A2AServer:
                       is read so an oversized one is never buffered whole.
                       Default 10 MiB; a PayloadValidator's max_bytes, if
                       smaller, takes precedence.
+        dashboard:    True (or a DashboardConfig) to also serve the browser
+                      dashboard: start() then runs an ops server on
+                      127.0.0.1:dashboard_port with the dashboard at /ui, and
+                      stop() stops it. See `server.ops` / `server.dashboard`.
+        dashboard_port: Port for that ops server. Default 9100.
+        admin_token:  Dashboard login token. Default: NEXUS_ADMIN_TOKEN, else
+                      one is generated and printed when the server starts.
 
     Raises:
         InvalidAgentError: agent is not @agent-decorated or has no async run().
@@ -437,6 +446,9 @@ class A2AServer:
         stream_heartbeat: float = _DEFAULT_HEARTBEAT_SEC,
         allow_insecure: bool = False,
         max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+        dashboard: bool | DashboardConfig = False,
+        dashboard_port: int | None = None,
+        admin_token: str | None = None,
     ) -> None:
         if max_body_bytes <= 0:
             raise ValueError(f"max_body_bytes must be > 0, got {max_body_bytes}")
@@ -476,7 +488,47 @@ class A2AServer:
         self._server: uvicorn.Server | None = None
         self._serve_task: asyncio.Task[None] | None = None
 
+        # Optional dashboard, served by its own ops server (never this port).
+        self.ops: AgentServer | None = None
+        self.dashboard: Dashboard | None = None
+        if dashboard:
+            self._init_dashboard(dashboard, dashboard_port, admin_token)
+
         self._app = self._build_app()
+
+    def _init_dashboard(
+        self,
+        option: bool | DashboardConfig,
+        port: int | None,
+        admin_token: str | None,
+    ) -> None:
+        """Wire Dashboard + AgentNetwork + AgentServer for dashboard=True."""
+        from nexus_a2a.core.agent_server import AgentServer
+        from nexus_a2a.dashboard import Dashboard, DashboardConfig
+        from nexus_a2a.dashboard.setup import (
+            DEFAULT_DASHBOARD_HOST,
+            DEFAULT_DASHBOARD_PORT,
+            resolve_admin_token,
+        )
+        from nexus_a2a.network import AgentNetwork
+
+        config = option if isinstance(option, DashboardConfig) else DashboardConfig()
+        token, generated = resolve_admin_token(admin_token)
+        network = AgentNetwork(task_manager=self.tasks)
+        self.dashboard = Dashboard(
+            admin_token=token, server=self, network=network, config=config
+        )
+        if generated:
+            self.dashboard.generated_token = token
+        # Loopback unless remote access was asked for explicitly.
+        ops_host = self.host if config.allow_remote else DEFAULT_DASHBOARD_HOST
+        self.ops = AgentServer(
+            network=network,
+            host=ops_host,
+            port=port if port is not None else DEFAULT_DASHBOARD_PORT,
+            admin_token=token,
+            dashboard=self.dashboard,
+        )
 
     # ── Agent resolution ──────────────────────────────────────────────────────
 
@@ -567,6 +619,19 @@ class A2AServer:
             self.security.summary() if self.security.enabled else "disabled",
         )
 
+        if self.ops is not None and self.dashboard is not None:
+            from nexus_a2a.dashboard.setup import announce, dashboard_url
+
+            try:
+                await self.ops.start()
+            except BaseException:
+                await self.stop()
+                raise
+            announce(
+                dashboard_url(self.ops.host, self.ops.port),
+                self.dashboard.generated_token,
+            )
+
     def _refuse_if_insecure(self) -> None:
         """
         Refuse to serve an agent with no security beyond this machine.
@@ -597,6 +662,8 @@ class A2AServer:
 
     async def stop(self) -> None:
         """Shut the server down cleanly. Safe to call when not running."""
+        if self.ops is not None:
+            await self.ops.stop()
         if self._server is not None:
             self._server.should_exit = True
 

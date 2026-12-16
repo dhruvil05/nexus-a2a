@@ -1435,6 +1435,8 @@ print(tracer.format_tree(trace))
 New in 2.1: a browser dashboard for a running agent. It shows what the agent is
 doing right now and lets you act on problems without a terminal.
 
+![nexus-a2a dashboard overview](https://raw.githubusercontent.com/dhruvil05/nexus-a2a/master/docs/images/dashboard-overview.jpg)
+
 | Page | Shows | Actions |
 |---|---|---|
 | Overview | Tasks in flight, completed/failed in the last 5 min, error rate, p50/p95 latency, DLQ size, security events, webhook deliveries, a 30-minute throughput chart | — |
@@ -1443,25 +1445,40 @@ doing right now and lets you act on problems without a terminal.
 | Issues | Failed tasks, the dead-letter queue, security events (failed logins, refused requests, refused webhooks), webhook failures | Retry, replay the DLQ |
 | Logs | Live `nexus_a2a` log lines, filterable by level and text (paste a task id) | Pause / resume |
 
-Turn it on in `nexus.toml`. It is served by the ops server, never on the
-agent's public port, and the ops admin token is the login:
+**Turn it on with one line** in `nexus.toml`:
 
 ```toml
-[ops]
-port        = 9100
-admin_token = "a-long-random-token"
-
 [dashboard]
 enabled = true
 ```
 
 ```bash
 nexus run --module agent:MyAgent
-nexus dashboard            # opens http://127.0.0.1:9100/ui/
 ```
 
-In development, `nexus dev --dashboard` gives every dev agent its own dashboard
-and prints a one-time login token.
+`nexus run` prints the address (`http://127.0.0.1:9100/ui/`) and a login
+token generated for that run. `nexus dashboard` opens the page in your browser.
+
+**From Python**, one argument does the same:
+
+```python
+server = A2AServer(MyAgent, dashboard=True)
+await server.start()      # prints the dashboard address and login token
+```
+
+`dashboard=DashboardConfig(...)` takes the same options as `[dashboard]`, and
+`dashboard_port=` / `admin_token=` override the defaults.
+
+In development, `nexus dev --dashboard` gives every dev agent its own dashboard.
+
+**The login token.** Set `NEXUS_ADMIN_TOKEN` (or `[ops] admin_token`) to choose
+your own and keep it across restarts. Do that in containers too, because terminal
+output there usually ends up in log storage. Without one, a token is generated
+at each start and shown once in the terminal. It is never written to the logs
+or put in a URL.
+
+The dashboard runs on the ops server (port 9100 on 127.0.0.1 unless `[ops]`
+says otherwise), never on the agent's public port.
 
 **Safe by default**
 
@@ -1488,7 +1505,8 @@ own dashboard. The JSON API behind it is documented in
 `nexus_a2a/dashboard/API.md`. Scripts can call it with an `X-Admin-Token`
 header.
 
-Without `nexus.toml`:
+For full control (your own `AgentNetwork`, or an existing ops server), wire the
+parts yourself:
 
 ```python
 from nexus_a2a import A2AServer, AgentNetwork, AgentServer
@@ -1554,7 +1572,7 @@ url         = "http://localhost:8080"   # where `nexus trace` / `nexus replay` g
 admin_token = "ops-secret"
 
 [dashboard]
-enabled         = false          # browser dashboard at <ops url>/ui; needs [ops] port + admin_token
+enabled         = false          # browser dashboard at <ops url>/ui (default 127.0.0.1:9100; token generated if unset)
 allow_replay    = true           # Retry / DLQ replay from the UI
 show_content    = false          # show message content (may contain personal data)
 allow_remote    = false          # serve clients other than this machine (use HTTPS)

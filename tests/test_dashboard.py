@@ -597,13 +597,15 @@ class TestConfig:
     def test_disabled_by_default(self):
         assert _cfg().dashboard.enabled is False
 
-    def test_needs_ops_port(self):
-        with pytest.raises(ConfigError, match="ops"):
-            _cfg(dashboard={"enabled": True})
+    def test_enabled_alone_implies_loopback_ops_server(self, monkeypatch):
+        monkeypatch.delenv("NEXUS_ADMIN_TOKEN", raising=False)
+        cfg = _cfg(dashboard={"enabled": True})
+        assert (cfg.ops.port, cfg.ops.host) == (9100, "127.0.0.1")
+        assert cfg.ops.url == "http://127.0.0.1:9100"
 
-    def test_needs_admin_token(self):
-        with pytest.raises(ConfigError, match="admin_token"):
-            _cfg(dashboard={"enabled": True}, ops={"port": 9100})
+    def test_explicit_ops_settings_win(self):
+        cfg = _cfg(dashboard={"enabled": True}, ops={"port": 9200, "host": "0.0.0.0"})
+        assert (cfg.ops.port, cfg.ops.host) == (9200, "0.0.0.0")
 
     def test_unknown_dashboard_key_rejected(self):
         with pytest.raises(ConfigError, match="show_contnet"):
@@ -904,3 +906,175 @@ class TestReviewStreamEndsOnLogout:
         finally:
             await ops.stop()
             await server.stop()
+
+
+# ── Easy setup: defaults, generated token, banner, A2AServer(dashboard=True) ─
+
+from nexus_a2a.dashboard.setup import (  # noqa: E402
+    dashboard_url,
+    resolve_admin_token,
+)
+
+
+class TestEasySetupHelpers:
+    def test_explicit_token_wins(self, monkeypatch):
+        monkeypatch.setenv("NEXUS_ADMIN_TOKEN", "from-env")
+        assert resolve_admin_token("explicit") == ("explicit", False)
+
+    def test_env_token_used(self, monkeypatch):
+        monkeypatch.setenv("NEXUS_ADMIN_TOKEN", "from-env")
+        assert resolve_admin_token(None) == ("from-env", False)
+
+    def test_token_generated_when_missing(self, monkeypatch):
+        monkeypatch.delenv("NEXUS_ADMIN_TOKEN", raising=False)
+        token, generated = resolve_admin_token(None)
+        assert generated is True and len(token) >= 32
+        assert resolve_admin_token(None)[0] != token
+
+    @pytest.mark.parametrize(
+        ("host", "url"),
+        [
+            ("127.0.0.1", "http://127.0.0.1:9100/ui/"),
+            ("0.0.0.0", "http://127.0.0.1:9100/ui/"),
+            ("::1", "http://[::1]:9100/ui/"),
+        ],
+    )
+    def test_dashboard_url(self, host, url):
+        assert dashboard_url(host, 9100) == url
+
+
+class TestEasySetupConfig:
+    def test_build_runtime_generates_token(self, monkeypatch):
+        monkeypatch.delenv("NEXUS_ADMIN_TOKEN", raising=False)
+        runtime = _cfg(dashboard={"enabled": True}).build_runtime(DashEcho)
+        dashboard = runtime.ops.dashboard
+        try:
+            assert dashboard.active
+            assert dashboard.generated_token
+            assert runtime.ops._admin_token == dashboard.generated_token
+            assert (runtime.ops.host, runtime.ops.port) == ("127.0.0.1", 9100)
+        finally:
+            dashboard.detach()
+
+    def test_env_token_not_reported_as_generated(self, monkeypatch):
+        monkeypatch.setenv("NEXUS_ADMIN_TOKEN", TOKEN)
+        runtime = _cfg(dashboard={"enabled": True}).build_runtime(DashEcho)
+        try:
+            assert runtime.ops.dashboard.generated_token is None
+            assert runtime.ops._admin_token == TOKEN
+        finally:
+            runtime.ops.dashboard.detach()
+
+    def test_nexus_run_banner(self, monkeypatch):
+        from nexus_a2a.cli.commands.run import describe_runtime
+
+        monkeypatch.delenv("NEXUS_ADMIN_TOKEN", raising=False)
+        cfg = _cfg(dashboard={"enabled": True})
+        runtime = cfg.build_runtime(DashEcho)
+        try:
+            text = "\n".join(describe_runtime(cfg, runtime))
+            assert "http://127.0.0.1:9100/ui/" in text
+            assert runtime.ops.dashboard.generated_token in text
+        finally:
+            runtime.ops.dashboard.detach()
+
+    def test_nexus_run_banner_hides_chosen_token(self, monkeypatch):
+        from nexus_a2a.cli.commands.run import describe_runtime
+
+        monkeypatch.setenv("NEXUS_ADMIN_TOKEN", TOKEN)
+        cfg = _cfg(dashboard={"enabled": True})
+        runtime = cfg.build_runtime(DashEcho)
+        try:
+            text = "\n".join(describe_runtime(cfg, runtime))
+            assert TOKEN not in text
+            assert "your ops admin token" in text
+        finally:
+            runtime.ops.dashboard.detach()
+
+
+class TestDashboardCommandResolution:
+    @pytest.fixture(autouse=True)
+    def _clean_env(self, monkeypatch):
+        for var in ("NEXUS_OPS_URL", "NEXUS_OPS_PORT", "NEXUS_DASHBOARD"):
+            monkeypatch.delenv(var, raising=False)
+
+    def test_order(self):
+        from nexus_a2a.cli.commands.dashboard import resolve_dashboard_ops_url as r
+
+        assert r("http://x:1", {"ops": {"url": "http://y:2"}}) == "http://x:1"
+        assert r(None, {"ops": {"url": "http://y:2"}}) == "http://y:2"
+        assert r(None, {"ops": {"port": 9300}}) == "http://127.0.0.1:9300"
+        assert r(None, {"dashboard": {"enabled": True}}) == "http://127.0.0.1:9100"
+        # Never the agent's own URL: the dashboard is not served there.
+        assert r(None, {"agent": {"url": "http://127.0.0.1:8001"}}) is None
+
+    def test_command_with_enabled_only_config(self, tmp_path, monkeypatch):
+        from click.testing import CliRunner
+
+        from nexus_a2a.cli.main import cli
+
+        (tmp_path / "nexus.toml").write_text(
+            '[agent]\nname = "a"\nurl = "http://127.0.0.1:8001"\n\n'
+            "[dashboard]\nenabled = true\n",
+            encoding="utf-8",
+        )
+        monkeypatch.chdir(tmp_path)
+        result = CliRunner().invoke(cli, ["dashboard", "--no-browser"])
+        assert result.exit_code == 0, result.output
+        assert "http://127.0.0.1:9100/ui/" in result.output
+
+
+class TestA2AServerDashboardShortcut:
+    def test_off_by_default(self):
+        server = A2AServer(DashEcho)
+        assert server.ops is None and server.dashboard is None
+
+    def test_wiring(self, monkeypatch):
+        monkeypatch.delenv("NEXUS_ADMIN_TOKEN", raising=False)
+        server = A2AServer(DashEcho, dashboard=True)
+        try:
+            assert server.dashboard.server is server
+            assert server.dashboard.tasks is server.tasks
+            assert (server.ops.host, server.ops.port) == ("127.0.0.1", 9100)
+            assert server.dashboard.generated_token
+        finally:
+            server.dashboard.detach()
+
+    def test_config_and_token_passed_through(self):
+        server = A2AServer(
+            DashEcho,
+            dashboard=DashboardConfig(show_content=True),
+            dashboard_port=9300,
+            admin_token=TOKEN,
+        )
+        try:
+            assert server.dashboard.config.show_content is True
+            assert server.ops.port == 9300
+            assert server.dashboard.generated_token is None
+        finally:
+            server.dashboard.detach()
+
+    async def test_start_serves_dashboard_and_stop_stops_it(self, monkeypatch, capsys):
+        monkeypatch.delenv("NEXUS_ADMIN_TOKEN", raising=False)
+        server = A2AServer(
+            DashEcho,
+            host="127.0.0.1",
+            port=_free_port(),
+            dashboard=True,
+            dashboard_port=_free_port(),
+        )
+        await server.start()
+        try:
+            token = server.dashboard.generated_token
+            err = capsys.readouterr().err
+            assert "/ui/" in err and token in err
+            base = f"http://127.0.0.1:{server.ops.port}"
+            async with httpx.AsyncClient(base_url=base) as client:
+                assert (await client.get("/ui/")).status_code == 200
+                login = await client.post("/ui/api/login", json={"token": token})
+                assert login.status_code == 200
+        finally:
+            await server.stop()
+        with pytest.raises(httpx.ConnectError):
+            async with httpx.AsyncClient() as client:
+                await client.get(f"http://127.0.0.1:{server.ops.port}/health")

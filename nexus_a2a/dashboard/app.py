@@ -185,6 +185,9 @@ class Dashboard:
         self._login_attempts: dict[str, deque[float]] = {}
         self._seed_lock = asyncio.Lock()
         self._attached = False
+        # Set when the login token was generated for this run (not chosen by
+        # the operator), so the starting command can show it once.
+        self.generated_token: str | None = None
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 

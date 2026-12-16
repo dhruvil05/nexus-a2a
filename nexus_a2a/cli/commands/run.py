@@ -97,6 +97,21 @@ def describe_runtime(cfg: Any, runtime: Any) -> list[str]:
         lines.append(
             f"  Ops:        [cyan]http://{ops.host}:{ops.port}[/cyan] [dim]({admin})[/dim]"
         )
+        dashboard = getattr(ops, "dashboard", None)
+        if dashboard is not None and dashboard.active:
+            from nexus_a2a.dashboard.setup import dashboard_url
+
+            lines.append(
+                f"  Dashboard:  [bold cyan]{dashboard_url(ops.host, ops.port)}[/bold cyan]"
+            )
+            if dashboard.generated_token:
+                lines.append(
+                    f"  Login token: [green]{dashboard.generated_token}[/green] "
+                    "[dim](generated for this run; set NEXUS_ADMIN_TOKEN to "
+                    "choose your own)[/dim]"
+                )
+            else:
+                lines.append("  Login:      [dim]your ops admin token[/dim]")
     return lines
 
 

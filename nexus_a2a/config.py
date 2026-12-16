@@ -270,7 +270,9 @@ class DashboardSectionConfig:
     """
     [dashboard] section — the browser dashboard on the ops server (2.1).
 
-    enabled:         Serve it at <ops url>/ui. Needs [ops] port and admin_token.
+    enabled:         Serve it at <ops url>/ui. Alone is enough: without [ops]
+                     port the ops server starts on 127.0.0.1:9100, and without
+                     an admin token one is generated and shown at startup.
     allow_replay:    Retry tasks and replay the DLQ from the UI.
     show_content:    Show message/artifact content (may contain personal data).
     allow_remote:    Serve clients other than this machine (use HTTPS).
@@ -688,20 +690,20 @@ class NexusConfig:
                 "agent.url",
             )
 
-        # The dashboard is served by the ops server and needs its admin token.
-        if self.dashboard.enabled:
-            if not self.ops.port:
-                raise ConfigError(
-                    "[dashboard] enabled needs the ops server: set [ops] port "
-                    "(or NEXUS_OPS_PORT).",
-                    "dashboard.enabled",
-                )
-            if not self.ops.admin_token.strip():
-                raise ConfigError(
-                    "[dashboard] enabled needs [ops] admin_token (or "
-                    "NEXUS_ADMIN_TOKEN): it is the dashboard's login.",
-                    "dashboard.enabled",
-                )
+        # The dashboard is served by the ops server. Enabling it is enough:
+        # an ops server on loopback is implied, and a missing admin token is
+        # generated in build_runtime().
+        if self.dashboard.enabled and not self.ops.port:
+            from nexus_a2a.dashboard.setup import (
+                DEFAULT_DASHBOARD_HOST,
+                DEFAULT_DASHBOARD_PORT,
+            )
+
+            self.ops.port = DEFAULT_DASHBOARD_PORT
+            self.ops.host = self.ops.host or DEFAULT_DASHBOARD_HOST
+            self.ops.url = self.ops.url or (
+                f"http://{self.ops.host}:{DEFAULT_DASHBOARD_PORT}"
+            )
 
         # Auth: jwt and api_key require a secret
         if self.security.auth_scheme in ("jwt", "api_key"):
@@ -1045,11 +1047,15 @@ class NexusConfig:
         if self.ops.port:
             network = AgentNetwork(task_manager=manager, dlq_store=dlq_store)
             dashboard = None
+            admin_token = self.ops.admin_token or None
+            generated = False
             if self.dashboard.enabled:
                 from nexus_a2a.dashboard import Dashboard, DashboardConfig
+                from nexus_a2a.dashboard.setup import resolve_admin_token
 
+                admin_token, generated = resolve_admin_token(admin_token)
                 dashboard = Dashboard(
-                    admin_token=self.ops.admin_token or None,
+                    admin_token=admin_token,
                     server=server,
                     network=network,
                     config=DashboardConfig(
@@ -1061,11 +1067,13 @@ class NexusConfig:
                         session_ttl_sec=self.dashboard.session_ttl_min * 60.0,
                     ),
                 )
+                if generated:
+                    dashboard.generated_token = admin_token
             ops = AgentServer(
                 network=network,
                 host=self.ops.host or bind_host,
                 port=self.ops.port,
-                admin_token=self.ops.admin_token or None,
+                admin_token=admin_token,
                 dashboard=dashboard,
             )
 
