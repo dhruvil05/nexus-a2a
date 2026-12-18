@@ -182,16 +182,29 @@ class BaseAdapter(ABC):
 
     # ── Shared helpers ────────────────────────────────────────────────────────
 
-    def extract_input(self, task: Task) -> str:
+    def extract_input(self, task: Task, describe_files: bool = True) -> str:
         """
         Pull the latest user message text out of a Task.
         Convenience method so every adapter doesn't repeat this pattern.
+
+        When the message carries files (2.2) and describe_files is True, a line
+        listing them (name, type, size; never their content) is appended, so
+        a text-only framework knows they exist. Your agent code reads them
+        with task.latest_message().files().
 
         Returns:
             The text content of the latest message, or "" if none.
         """
         msg = task.latest_message()
-        return msg.text() if msg else ""
+        if msg is None:
+            return ""
+        text = msg.text()
+        files = msg.files() if describe_files else []
+        if not files:
+            return text
+        listed = "; ".join(_describe_file(f) for f in files)
+        note = f"[Attached files: {listed}]"
+        return f"{text}\n\n{note}" if text else note
 
     def make_result(
         self,
@@ -223,3 +236,21 @@ class BaseAdapter(ABC):
             framework=self.framework_name,
             reason=str(exc),
         )
+
+
+def _describe_file(file: Any) -> str:
+    """'report.pdf (application/pdf, 12.3 KiB, inline)' — metadata only."""
+    size = file.size
+    if size is None:
+        shown = None
+    elif size < 1024:
+        shown = f"{size} B"
+    elif size < 1024 * 1024:
+        shown = f"{size / 1024:.1f} KiB"
+    else:
+        shown = f"{size / (1024 * 1024):.1f} MiB"
+    details = [file.mime_type or "unknown type"]
+    if shown:
+        details.append(shown)
+    details.append("inline" if file.is_inline else "link")
+    return f"{file.name or 'unnamed file'} ({', '.join(details)})"

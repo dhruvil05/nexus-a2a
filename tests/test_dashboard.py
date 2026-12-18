@@ -514,6 +514,15 @@ class TestStatic:
         assert setup.ui.get("/ui/static/app.js").status_code == 200
         assert setup.ui.get("/ui/static/app.css").status_code == 200
 
+    def test_theme_assets_served_and_referenced(self, setup: Setup):
+        """The theme script and favicon ship as same-origin files (strict CSP)."""
+        index = setup.ui.get("/ui/").text
+        for name in ("theme.js", "favicon.svg"):
+            assert f"/ui/static/{name}" in index
+            assert setup.ui.get(f"/ui/static/{name}").status_code == 200
+        # No inline scripts or styles: the CSP would block them.
+        assert "<script>" not in index and "style=" not in index
+
     @pytest.mark.parametrize("name", ["..%2Fapp.py", ".hidden", "missing.js"])
     def test_no_traversal_or_unknown_files(self, setup: Setup, name: str):
         assert setup.ui.get(f"/ui/static/{name}").status_code == 404

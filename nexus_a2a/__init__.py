@@ -81,6 +81,15 @@ from nexus_a2a.core.task_manager import (
 )
 from nexus_a2a.decorators import agent, get_card
 
+# ── Task models ───────────────────────────────────────────────────────────────
+from nexus_a2a.files import (
+    FetchPolicy,
+    FileFetchError,
+    FileLimits,
+    FileRejectedError,
+    fetch_uri,
+)
+
 # ── Agent models ──────────────────────────────────────────────────────────────
 from nexus_a2a.models.agent import (
     AgentAuthentication,
@@ -91,10 +100,10 @@ from nexus_a2a.models.agent import (
     InputMode,
     OutputMode,
 )
-
-# ── Task models ───────────────────────────────────────────────────────────────
 from nexus_a2a.models.task import (
     Artifact,
+    File,
+    FileContent,
     Message,
     MessageRole,
     NeedsInput,
@@ -222,7 +231,7 @@ from nexus_a2a.transport.webhook import (
 try:
     __version__ = _pkg_version("nexus-a2a")
 except PackageNotFoundError:  # running from a source tree without an install
-    __version__ = "2.1.1"
+    __version__ = "2.2.0"
 
 
 # ── What gets exported when someone does: from nexus_a2a import * ─────────────
@@ -379,6 +388,13 @@ __all__ = [
     "NeedsInput",
     "PushNotificationConfig",
     "Message",
+    "File",
+    "FileContent",
+    "FileLimits",
+    "FetchPolicy",
+    "FileRejectedError",
+    "FileFetchError",
+    "fetch_uri",
     "MessageRole",
     "Part",
     "PartType",

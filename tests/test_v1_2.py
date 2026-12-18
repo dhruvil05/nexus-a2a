@@ -623,6 +623,7 @@ class TestToDict:
             "push",
             "ops",
             "dashboard",
+            "files",
         }
         assert set(d.keys()) == expected_keys
 

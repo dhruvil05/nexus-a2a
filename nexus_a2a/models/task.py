@@ -13,13 +13,29 @@ Lifecycle:
 
 from __future__ import annotations
 
+import base64
+import binascii
+import builtins
+import mimetypes
+import os
+import re
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
+
+if TYPE_CHECKING:
+    from nexus_a2a.files import FetchPolicy
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -75,6 +91,251 @@ class MessageRole(str, Enum):
     AGENT = "agent"
 
 
+# ── Files ─────────────────────────────────────────────────────────────────────
+
+# Default cap on one inline file, decoded. Leaves room inside the 10 MiB request
+# cap for base64's ~33% overhead. Raise it with FileLimits / [files].
+DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024
+
+_B64 = re.compile(r"[A-Za-z0-9+/]*+={0,2}")  # possessive: no backtracking
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+MAX_URI_LENGTH = 8192
+MAX_MIME_LENGTH = 255
+_URI = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://", re.ASCII)
+_UNSAFE_NAME = re.compile(r"[\x00-\x1f\x7f/\\]")
+
+
+# Python's own extension table only: the module-level guess_type() also reads
+# the Windows registry, so ".csv" would guess differently per machine.
+_MIME_TABLE = mimetypes.MimeTypes()
+
+
+def _guess_mime(name: str) -> tuple[str | None, str | None]:
+    return _MIME_TABLE.guess_type(name)
+
+
+def _decoded_size(b64: str) -> int:
+    """Exact decoded length of padded base64, computed without decoding."""
+    if not b64:
+        return 0
+    return len(b64) * 3 // 4 - (
+        2 if b64.endswith("==") else 1 if b64.endswith("=") else 0
+    )
+
+
+def _is_base64(value: str) -> bool:
+    return bool(value) and len(value) % 4 == 0 and _B64.fullmatch(value) is not None
+
+
+def _loose_base64(value: str) -> str | None:
+    """
+    2.1 senders often base64-encoded with line breaks (base64.encodebytes,
+    MIME): equal-width lines, a multiple of 4 wide, the last one shorter.
+    Return the strict form (strict input is returned as is), or None.
+    Anything looser (spaces, unpadded,
+    ragged lines) is not taken as base64: "Quarterly report" or
+    "hello\nworld" must not turn into file bytes.
+    """
+    if "\n" not in value:
+        return value if _is_base64(value) else None
+    lines = value.replace("\r\n", "\n").rstrip("\n").split("\n")
+    width = len(lines[0])
+    if (
+        width == 0
+        or width % 4
+        or any(len(line) != width for line in lines[:-1])
+        or not 0 < len(lines[-1]) <= width
+    ):
+        return None
+    compact = "".join(lines)
+    return compact if _is_base64(compact) else None
+
+
+def _safe_name(name: str | None) -> str | None:
+    """
+    A file name fit for display only: no path separators, no control
+    characters, at most 255 characters. Never use it as a filesystem path.
+    """
+    if name is None:
+        return None
+    # Drop invisible / format characters (e.g. U+202E RIGHT-TO-LEFT OVERRIDE,
+    # which makes "invoice\u202egpj.exe" display as "invoiceexe.jpg").
+    name = "".join(
+        ch for ch in str(name) if unicodedata.category(ch) not in ("Cc", "Cf")
+    )
+    cleaned = _UNSAFE_NAME.sub("_", name).strip()
+    cleaned = cleaned.lstrip(".") or "file"
+    return cleaned[:255]
+
+
+class FileContent(BaseModel):
+    """
+    A file inside a message or artifact: inline bytes or a URI, never both.
+
+    Fields:
+        name:      Display name only, sanitised; never used as a path.
+        mime_type: Declared MIME type ("application/pdf"). Not trusted: see
+                   FileLimits(verify_mime=True) to check it against the bytes.
+        bytes:     Base64 (standard alphabet, padded) for inline files.
+        uri:       Where to fetch the file. nexus never fetches it by itself;
+                   call fetch() with a FetchPolicy when you want it.
+        size:      Decoded size in bytes. Computed for inline files.
+
+    Build one with FileContent.from_bytes() / from_path(), or File(...).
+    """
+
+    name: str | None = Field(default=None, max_length=1024)
+    mime_type: str | None = Field(default=None, max_length=MAX_MIME_LENGTH)
+    bytes: str | None = None
+    uri: str | None = Field(default=None, max_length=MAX_URI_LENGTH)
+    size: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_a2a_keys(cls, data: Any) -> Any:
+        # The A2A spec spells it mimeType.
+        if isinstance(data, dict) and "mimeType" in data and "mime_type" not in data:
+            data = {**data, "mime_type": data["mimeType"]}
+            data.pop("mimeType", None)
+        return data
+
+    @model_validator(mode="after")
+    def _check(self) -> FileContent:
+        if (self.bytes is None) == (self.uri is None):
+            raise ValueError("A file needs exactly one of 'bytes' or 'uri'.")
+        if self.bytes is not None:
+            if self.bytes and not _is_base64(self.bytes):
+                raise ValueError("File 'bytes' must be standard, padded base64.")
+            self.size = _decoded_size(self.bytes)
+        if self.uri is not None and (
+            not self.uri.strip() or _CONTROL.search(self.uri) is not None
+        ):
+            raise ValueError("File 'uri' is empty or contains control characters.")
+        if self.mime_type is not None and _CONTROL.search(self.mime_type):
+            raise ValueError("File 'mime_type' contains control characters.")
+        self.name = _safe_name(self.name)
+        return self
+
+    # ── Construction ──────────────────────────────────────────────────────────
+
+    @classmethod
+    def from_bytes(
+        cls,
+        data: builtins.bytes,
+        name: str | None = None,
+        mime_type: str | None = None,
+    ) -> FileContent:
+        """An inline file from raw bytes."""
+        if mime_type is None and name:
+            mime_type = _guess_mime(name)[0]
+        return cls(
+            name=name,
+            mime_type=mime_type or "application/octet-stream",
+            bytes=base64.b64encode(data).decode("ascii"),
+        )
+
+    @classmethod
+    def from_path(
+        cls,
+        path: str | os.PathLike[str],
+        name: str | None = None,
+        mime_type: str | None = None,
+        max_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    ) -> FileContent:
+        """
+        An inline file read from disk, refusing anything over max_bytes
+        (checked before reading).
+        """
+        size = os.path.getsize(path)
+        if size > max_bytes:
+            raise ValueError(
+                f"{os.fspath(path)!r} is {size} bytes, over the {max_bytes}-byte "
+                "inline limit; send large files as a URI instead."
+            )
+        with open(path, "rb") as fh:
+            data = fh.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError(f"{os.fspath(path)!r} grew past {max_bytes} bytes.")
+        return cls.from_bytes(
+            data, name=name or os.path.basename(os.fspath(path)), mime_type=mime_type
+        )
+
+    @classmethod
+    def from_uri(
+        cls, uri: str, name: str | None = None, mime_type: str | None = None
+    ) -> FileContent:
+        """A file passed by reference."""
+        if mime_type is None and name:
+            mime_type = _guess_mime(name)[0]
+        return cls(name=name, mime_type=mime_type, uri=uri)
+
+    # ── Reading ───────────────────────────────────────────────────────────────
+
+    @property
+    def is_inline(self) -> bool:
+        return self.bytes is not None
+
+    def read_bytes(self, max_bytes: int = DEFAULT_MAX_FILE_BYTES) -> builtins.bytes:
+        """
+        Decode an inline file.
+
+        Raises:
+            ValueError: The file is a URI (use fetch()), or is over max_bytes
+                        (checked before decoding).
+        """
+        if self.bytes is None:
+            raise ValueError("This file is a URI; use await file.fetch(policy).")
+        size = _decoded_size(self.bytes)
+        if size > max_bytes:
+            raise ValueError(f"File is {size} bytes, over the {max_bytes}-byte limit.")
+        try:
+            return base64.b64decode(self.bytes, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("File 'bytes' is not valid base64.") from exc
+
+    async def fetch(self, policy: FetchPolicy | None = None) -> builtins.bytes:
+        """
+        The file's bytes: decoded if inline, otherwise downloaded under
+        `policy` (default FetchPolicy(): https only, public addresses only,
+        no redirects, 25 MiB cap).
+        """
+        from nexus_a2a.files import FetchPolicy, fetch_uri
+
+        policy = policy or FetchPolicy()
+        if self.bytes is not None:
+            return self.read_bytes(max_bytes=policy.max_bytes)
+        assert self.uri is not None
+        return await fetch_uri(self.uri, policy)
+
+
+class File(FileContent):
+    """
+    Shorthand for building a file, mainly as an agent's return value:
+
+        return File(pdf_bytes, name="report.pdf", mime_type="application/pdf")
+        return File(uri="https://files.example.com/q3.csv", mime_type="text/csv")
+        return ["Here is the chart", File(png, name="chart.png")]
+    """
+
+    def __init__(
+        self,
+        data: builtins.bytes | None = None,
+        /,
+        **kwargs: Any,
+    ) -> None:
+        if data is not None:
+            if "bytes" in kwargs or "uri" in kwargs:
+                raise TypeError("Pass raw data positionally, or bytes=/uri=, not both.")
+            name = kwargs.get("name")
+            if not kwargs.get("mime_type") and name:
+                kwargs["mime_type"] = _guess_mime(name)[0]
+            kwargs.setdefault("mime_type", None)
+            if not kwargs["mime_type"]:
+                kwargs["mime_type"] = "application/octet-stream"
+            kwargs["bytes"] = base64.b64encode(data).decode("ascii")
+        super().__init__(**kwargs)
+
+
 # ── Content building blocks ───────────────────────────────────────────────────
 
 
@@ -86,22 +347,147 @@ class Part(BaseModel):
     Examples:
         Part(type=PartType.TEXT, content="Hello, agent!")
         Part(type=PartType.JSON, content={"query": "AI papers 2025"})
-        Part(type=PartType.FILE, content="https://example.com/doc.pdf", mime_type="application/pdf")
+        Part(type=PartType.FILE, file=FileContent.from_uri("https://example.com/doc.pdf"))
+        Part.from_file(FileContent.from_path("report.pdf"))
+
+    File parts (2.2): `file` holds a FileContent. For compatibility with 2.1
+    peers, `content` mirrors it — the URI, or the base64 for inline files —
+    and a 2.1-style `Part(type=FILE, content="https://...")` is turned into
+    `file` when it is loaded. Parts in the A2A specification's shape
+    (`{"kind": "text" | "data" | "file", ...}`) are accepted too.
     """
 
     type: PartType
-    content: Any = Field(description="The actual payload — string, dict, or URL.")
+    content: Any = Field(
+        default=None, description="The actual payload — string, dict, or URL."
+    )
     mime_type: str | None = Field(
         default=None,
+        max_length=MAX_MIME_LENGTH,
         description="MIME type hint — mainly used when type=FILE.",
     )
+    file: FileContent | None = Field(
+        default=None, description="The file, for type=FILE parts (2.2)."
+    )
 
-    @field_validator("content", mode="before")
+    @model_validator(mode="before")
     @classmethod
-    def _content_not_none(cls, v: Any) -> Any:
-        if v is None:
+    def _normalise(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        if "kind" in data and "type" not in data:
+            data = _from_a2a_part(data)
+        if (
+            str(data.get("type")) in ("file", "PartType.FILE")
+            or data.get("type") is PartType.FILE
+        ):
+            data = _normalise_file_part(data)
+        return data
+
+    @model_validator(mode="after")
+    def _check(self) -> Part:
+        if self.file is not None:
+            if self.type != PartType.FILE:
+                raise ValueError("Only type='file' parts can carry 'file'.")
+            # One declared type: limits check file.mime_type, while 2.1
+            # code reads part.mime_type, so they must not disagree.
+            if (
+                self.mime_type
+                and self.file.mime_type
+                and _base_mime(self.mime_type) != _base_mime(self.file.mime_type)
+            ):
+                raise ValueError(
+                    "Part 'mime_type' and file 'mime_type' disagree; send one type."
+                )
+            # 2.1 peers read content and mime_type.
+            self.content = (
+                self.file.uri if self.file.uri is not None else self.file.bytes
+            )
+            self.mime_type = self.mime_type or self.file.mime_type
+            if self.file.mime_type is None and self.mime_type:
+                self.file.mime_type = self.mime_type
+        if self.content is None:
             raise ValueError("Part.content must not be None.")
-        return v
+        return self
+
+    @model_serializer(mode="wrap")
+    def _serialise(self, handler: SerializerFunctionWrapHandler) -> Any:
+        data = handler(self)
+        # Inline bytes already travel in `content` (for 2.1 peers); do not send
+        # them twice. A loader rebuilds file.bytes from content.
+        if isinstance(data, dict):
+            file = data.get("file")
+            if isinstance(file, dict) and file.get("bytes") is not None:
+                data["file"] = {k: v for k, v in file.items() if k != "bytes"}
+                data["file"]["inline"] = True
+            elif file is None:
+                data.pop("file", None)
+        return data
+
+    @classmethod
+    def from_file(cls, file: FileContent) -> Part:
+        """A file part."""
+        return cls(type=PartType.FILE, file=file)
+
+
+def _from_a2a_part(data: dict[str, Any]) -> dict[str, Any]:
+    """A2A spec part -> nexus part dict."""
+    kind = data.get("kind")
+    if kind == "text":
+        return {"type": "text", "content": data.get("text")}
+    if kind == "data":
+        return {"type": "json", "content": data.get("data")}
+    if kind == "file":
+        file = data.get("file")
+        if not isinstance(file, dict):
+            raise ValueError("A2A file part needs a 'file' object.")
+        return {"type": "file", "file": dict(file)}
+    raise ValueError(f"Unknown part kind {kind!r}.")
+
+
+def _normalise_file_part(data: dict[str, Any]) -> dict[str, Any]:
+    """
+    Fill `file` for a file part from whatever shape it arrived in:
+    a full `file` object, a 2.2 `file` whose bytes ride in `content`, or a
+    2.1 part with only `content` (+ `mime_type`).
+    """
+    data = dict(data)
+    content = data.get("content")
+    file = data.get("file")
+    if isinstance(file, FileContent):
+        return data
+    if isinstance(file, dict):
+        file = dict(file)
+        if "mimeType" in file:
+            file["mime_type"] = file.pop("mimeType")
+        inline = file.pop("inline", None)
+        if (
+            file.get("bytes") is None
+            and file.get("uri") is None
+            and isinstance(content, str)
+        ):
+            if inline or not _URI.match(content):
+                file["bytes"] = content
+            else:
+                file["uri"] = content
+        if file.get("mime_type") is None:
+            file["mime_type"] = data.get("mime_type")
+        data["file"] = file
+        return data
+    # 2.1 shape: content only.
+    if isinstance(content, str) and content:
+        if _URI.match(content):
+            data["file"] = {"uri": content, "mime_type": data.get("mime_type")}
+        else:
+            strict = _loose_base64(content)
+            if strict is not None:
+                data["content"] = strict
+                data["file"] = {"bytes": strict, "mime_type": data.get("mime_type")}
+    return data
+
+
+def _base_mime(value: str) -> str:
+    return value.split(";", 1)[0].strip().lower()
 
 
 class Message(BaseModel):
@@ -141,12 +527,70 @@ class Message(BaseModel):
             parts=[Part(type=PartType.TEXT, content=text)],
         )
 
+    @classmethod
+    def user_data(cls, data: dict[str, Any] | list[Any]) -> Message:
+        """Shortcut: a user message carrying structured data (a JSON part)."""
+        return cls(
+            role=MessageRole.USER, parts=[Part(type=PartType.JSON, content=data)]
+        )
+
     def text(self) -> str:
         """
         Extract all TEXT parts and join them into a single string.
         Useful for simple agents that only deal with plain text.
         """
         return " ".join(str(p.content) for p in self.parts if p.type == PartType.TEXT)
+
+    def files(self) -> list[FileContent]:
+        """Every file attached to this message, in order."""
+        return _files_of(self.parts)
+
+    def data(self) -> Any:
+        """
+        The structured data in this message's JSON parts: the dicts merged
+        (later keys win), a single non-dict value as is, or None if there is
+        none.
+        """
+        return _data_of(self.parts)
+
+    def with_file(
+        self,
+        source: builtins.bytes | str | os.PathLike[str] | FileContent,
+        *,
+        name: str | None = None,
+        mime_type: str | None = None,
+        max_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    ) -> Message:
+        """
+        A copy of this message with a file attached inline.
+
+        `source` is raw bytes, a path (read and size-checked before reading;
+        MIME type guessed from the name), or a FileContent.
+        """
+        if isinstance(source, FileContent):
+            file = source
+        elif isinstance(source, builtins.bytes | bytearray):
+            if len(source) > max_bytes:
+                raise ValueError(
+                    f"File is {len(source)} bytes, over the {max_bytes}-byte inline "
+                    "limit; use with_file_uri() for large files."
+                )
+            file = FileContent.from_bytes(builtins.bytes(source), name, mime_type)
+        else:
+            file = FileContent.from_path(source, name, mime_type, max_bytes=max_bytes)
+        return self.model_copy(update={"parts": [*self.parts, Part.from_file(file)]})
+
+    def with_file_uri(
+        self, uri: str, *, name: str | None = None, mime_type: str | None = None
+    ) -> Message:
+        """A copy of this message with a file attached by reference."""
+        file = FileContent.from_uri(uri, name=name, mime_type=mime_type)
+        return self.model_copy(update={"parts": [*self.parts, Part.from_file(file)]})
+
+    def with_data(self, data: dict[str, Any] | list[Any]) -> Message:
+        """A copy of this message with a JSON part added."""
+        part = Part(type=PartType.JSON, content=data)
+        return self.model_copy(update={"parts": [*self.parts, part]})
 
 
 class Artifact(BaseModel):
@@ -168,6 +612,30 @@ class Artifact(BaseModel):
     description: str | None = None
     parts: list[Part] = Field(min_length=1)
     created_at: datetime = Field(default_factory=_utcnow)
+
+    def files(self) -> list[FileContent]:
+        """Every file in this artifact, in order."""
+        return _files_of(self.parts)
+
+    def data(self) -> Any:
+        """The structured data in this artifact's JSON parts (see Message.data)."""
+        return _data_of(self.parts)
+
+
+def _files_of(parts: list[Part]) -> list[FileContent]:
+    return [p.file for p in parts if p.type == PartType.FILE and p.file is not None]
+
+
+def _data_of(parts: list[Part]) -> Any:
+    values = [p.content for p in parts if p.type == PartType.JSON]
+    if not values:
+        return None
+    if all(isinstance(v, dict) for v in values):
+        merged: dict[str, Any] = {}
+        for value in values:
+            merged.update(value)
+        return merged
+    return values[0] if len(values) == 1 else values
 
 
 # ── Control signal ────────────────────────────────────────────────────────────

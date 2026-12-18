@@ -38,7 +38,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from starlette.requests import Request
 from starlette.responses import (
@@ -52,6 +52,8 @@ from starlette.routing import BaseRoute, Route
 from nexus_a2a.core.task_manager import TaskAlreadyDoneError, TaskNotFoundError
 from nexus_a2a.dashboard.events import EventHub, state_of, task_summary
 from nexus_a2a.dashboard.logbuffer import RingLogHandler
+from nexus_a2a.models.task import FileContent, PartType
+from nexus_a2a.security.redaction import redact_url
 
 if TYPE_CHECKING:
     from nexus_a2a.core.a2a_server import A2AServer
@@ -77,6 +79,12 @@ _SECURITY_HEADERS = {
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
     "Cache-Control": "no-store",
+}
+_STATIC_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
 }
 _TERMINAL = {"completed", "failed", "cancelled"}
 _MAX_LOGIN_BODY = 4096
@@ -242,6 +250,13 @@ class Dashboard:
             ("/ui/api/tasks/{task_id}", self._task_detail, ["GET"], True, False),
             ("/ui/api/tasks/{task_id}/cancel", self._task_cancel, ["POST"], True, True),
             ("/ui/api/tasks/{task_id}/retry", self._task_retry, ["POST"], True, True),
+            (
+                "/ui/api/tasks/{task_id}/files/{loc}",
+                self._task_file,
+                ["GET"],
+                True,
+                False,
+            ),
             ("/ui/api/issues", self._issues, ["GET"], True, False),
             ("/ui/api/dlq/replay", self._dlq_replay, ["POST"], True, True),
             ("/ui/api/logs", self._logs, ["GET"], True, False),
@@ -574,15 +589,22 @@ class Dashboard:
             {
                 "task": summary,
                 "history": [
-                    {"role": str(m.role), "parts": [self._part(p) for p in m.parts]}
-                    for m in task.history
+                    {
+                        "role": str(m.role),
+                        "parts": [
+                            self._part(p, f"h{mi}.{pi}") for pi, p in enumerate(m.parts)
+                        ],
+                    }
+                    for mi, m in enumerate(task.history)
                 ],
                 "artifacts": [
                     {
                         "name": getattr(a, "name", None),
-                        "parts": [self._part(p) for p in a.parts],
+                        "parts": [
+                            self._part(p, f"a{ai}.{pi}") for pi, p in enumerate(a.parts)
+                        ],
                     }
-                    for a in task.artifacts
+                    for ai, a in enumerate(task.artifacts)
                 ],
                 "timeline": timeline,
                 "trace": _trace_for(task.id),
@@ -788,7 +810,10 @@ class Dashboard:
     def _file(self, name: str) -> Response:
         if name not in self._static_files:
             raise _ApiError(404, "Not Found")
-        return FileResponse(STATIC_DIR / name)
+        # Explicit types: guessing reads the Windows registry, which on some
+        # machines maps .js to text/plain, and nosniff then blocks the script.
+        media_type = _STATIC_TYPES.get(Path(name).suffix.lower())
+        return FileResponse(STATIC_DIR / name, media_type=media_type)
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 
@@ -826,7 +851,9 @@ class Dashboard:
             return summary
         return {**summary, "preview": None, "error": hide_error(summary.get("error"))}
 
-    def _part(self, part: Part) -> dict[str, Any]:
+    def _part(self, part: Part, loc: str | None = None) -> dict[str, Any]:
+        if part.type == PartType.FILE and part.file is not None:
+            return self._file_part(part.file, loc)
         content = part.content
         length = (
             len(content)
@@ -842,6 +869,69 @@ class Dashboard:
                 "redacted": False,
             }
         return {"type": kind, "content": None, "length": length, "redacted": True}
+
+    def _file_part(self, file: FileContent, loc: str | None) -> dict[str, Any]:
+        """
+        A file as the dashboard shows it: metadata only. The bytes are never
+        sent in the task view; with show_content they can be fetched one
+        at a time from /files/{loc}. URIs are shown redacted to their host
+        (they often carry tokens) and are never fetched by the dashboard.
+        """
+        info = {
+            "name": file.name,
+            "mime_type": file.mime_type,
+            "size": file.size,
+            "inline": file.is_inline,
+            "uri": redact_url(file.uri, keep_path=False) if file.uri else None,
+        }
+        shown = self.config.show_content and file.is_inline and loc is not None
+        return {
+            "type": "file",
+            "content": None,
+            "length": file.size or 0,
+            "redacted": not self.config.show_content,
+            "file": info,
+            "loc": loc if shown else None,
+            "preview": bool(shown and _previewable(file)),
+        }
+
+    async def _task_file(self, request: Request) -> Response:
+        """
+        One inline file, for an operator who may see content.
+
+        Previewable images (PNG, JPEG, GIF, WebP up to 2 MiB) are sent with
+        their type for an <img>; everything else as an attachment of type
+        application/octet-stream, so the browser never renders it. A sandbox
+        CSP and nosniff apply either way.
+        """
+        if not self.config.show_content:
+            raise _ApiError(
+                403, "File content is hidden ([dashboard] show_content = false)."
+            )
+        task = await self._get_task(request.path_params["task_id"])
+        file = _locate_file(task, request.path_params["loc"])
+        if file is None or not file.is_inline:
+            raise _ApiError(404, "No inline file there.")
+        data = file.read_bytes(max_bytes=max(file.size or 0, 1))
+        preview = request.query_params.get("preview") == "1" and _previewable(file)
+        headers = {
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        }
+        if preview:
+            media_type = (file.mime_type or "").split(";", 1)[0].strip().lower()
+            headers["Content-Disposition"] = "inline"
+        else:
+            media_type = "application/octet-stream"
+            safe = (file.name or "file").encode("ascii", "replace").decode()
+            safe = safe.replace('"', "_").replace("?", "_")
+            # ASCII fallback plus the real name (RFC 6266 / 5987).
+            real = quote(file.name or "file", safe="")
+            headers["Content-Disposition"] = (
+                f"attachment; filename=\"{safe}\"; filename*=UTF-8''{real}"
+            )
+        return Response(content=data, media_type=media_type, headers=headers)
 
     def _dlq(self) -> Any:
         if self.network is None:
@@ -870,6 +960,37 @@ class Dashboard:
 
 
 # ── Module helpers ────────────────────────────────────────────────────────────
+
+
+_PREVIEW_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+_MAX_PREVIEW_BYTES = 2 * 1024 * 1024
+_LOC = re.compile(r"^([ha])(\d{1,6})\.(\d{1,6})$")
+
+
+def _previewable(file: FileContent) -> bool:
+    """Raster images only (never SVG: it can carry script), and small."""
+    mime = (file.mime_type or "").split(";", 1)[0].strip().lower()
+    return (
+        mime in _PREVIEW_TYPES
+        and file.is_inline
+        and (file.size or 0) <= _MAX_PREVIEW_BYTES
+    )
+
+
+def _locate_file(task: Task, loc: str) -> FileContent | None:
+    """The file at 'h<message>.<part>' (history) or 'a<artifact>.<part>'."""
+    match = _LOC.match(loc)
+    if match is None:
+        return None
+    where, outer, inner = match.group(1), int(match.group(2)), int(match.group(3))
+    containers = task.history if where == "h" else task.artifacts
+    if outer >= len(containers):
+        return None
+    parts = containers[outer].parts
+    if inner >= len(parts):
+        return None
+    part = parts[inner]
+    return part.file if part.type == PartType.FILE else None
 
 
 def _client(request: Request) -> str | None:

@@ -40,6 +40,10 @@ from nexus_a2a.transport.sse import (
 )
 from nexus_a2a.transport.tracing import Tracer, TraceStore
 
+#: wire_format="auto": wait this long before reading a card again after a
+#: failed read (meanwhile the nexus shape, which every nexus server reads).
+_WIRE_PROBE_RETRY_SEC = 30.0
+
 logger = logging.getLogger(__name__)
 
 _AGENT_CARD_PATH = "/.well-known/agent-card.json"
@@ -61,9 +65,14 @@ def _build_send_params(
     context_id: str | None,
     task_id: str | None = None,
     push_notification: PushNotificationConfig | dict[str, Any] | None = None,
+    wire_format: str = "nexus",
 ) -> dict[str, Any]:
     """Build the params object shared by message/send and message/stream."""
-    params: dict[str, Any] = {"message": message.model_dump(mode="json")}
+    from nexus_a2a.models.wire import to_wire
+
+    params: dict[str, Any] = {
+        "message": to_wire(message.model_dump(mode="json"), wire_format)  # type: ignore[arg-type]
+    }
     if skill_id:
         params["skillId"] = skill_id
     if context_id:
@@ -380,6 +389,12 @@ class A2AHttpClient:
                          while reading). None disables the cap.
         max_sse_line:    Longest SSE line accepted from stream_message()
                          (default 1 MiB). None disables the cap.
+        wire_format:     How parts are written in requests (2.2): "nexus"
+                         (default, what 2.1 servers read), "a2a" (the A2A
+                         specification's part shape), or "auto" (read the
+                         remote agent card once and use what it advertises;
+                         "nexus" if it advertises nothing). Responses are
+                         read in either shape.
 
     Exceeding either limit raises ResponseTooLargeError.
     """
@@ -397,7 +412,17 @@ class A2AHttpClient:
         *,
         max_response_bytes: int | None = DEFAULT_MAX_RESPONSE_BYTES,
         max_sse_line: int | None = DEFAULT_MAX_SSE_LINE,
+        wire_format: str = "nexus",
     ) -> None:
+        if wire_format not in ("nexus", "a2a", "auto"):
+            raise ValueError(
+                f"wire_format must be 'nexus', 'a2a' or 'auto', got {wire_format!r}"
+            )
+        self._wire_format = wire_format
+        # wire_format="auto": the answer once the card was read, and when a
+        # failed read may be retried.
+        self._wire_resolved: str | None = None
+        self._wire_probe_after = 0.0
         self._base_url = base_url.rstrip("/")
         self._max_response_bytes = max_response_bytes
         self._max_sse_line = max_sse_line
@@ -448,6 +473,45 @@ class A2AHttpClient:
         """Current circuit breaker state, or None if disabled."""
         return self._cb.state if self._cb else None
 
+    async def _resolved_wire_format(self) -> str:
+        """
+        The part shape to write. For "auto", read the agent card once: a card
+        advertising capabilities.wireFormat "a2a" gets "a2a", anything else
+        (including a card that cannot be read) "nexus", which every
+        nexus-a2a server accepts.
+        """
+        if self._wire_format != "auto":
+            return self._wire_format
+        if self._wire_resolved is not None:
+            return self._wire_resolved
+        now = time.monotonic()
+        if now < self._wire_probe_after:
+            return "nexus"
+        # One plain attempt: no retries, and outside the circuit breaker, so
+        # an unreachable peer fails as fast as without "auto".
+        try:
+            response = await self._require_client().get(
+                f"{self._base_url}{_AGENT_CARD_PATH}"
+            )
+            response.raise_for_status()
+            card = response.json()
+        except Exception:  # noqa: BLE001 - fall back to the format everyone reads
+            logger.debug(
+                "wire_format=auto: could not read the agent card", exc_info=True
+            )
+            # Not cached: a peer that was briefly down is asked again later.
+            self._wire_probe_after = now + _WIRE_PROBE_RETRY_SEC
+            return "nexus"
+        capabilities = card.get("capabilities") if isinstance(card, dict) else None
+        chosen = (
+            "a2a"
+            if isinstance(capabilities, dict)
+            and capabilities.get("wireFormat") == "a2a"
+            else "nexus"
+        )
+        self._wire_resolved = chosen
+        return chosen
+
     async def fetch_agent_card(self) -> AgentCard:
         """
         Fetch and parse the remote agent's AgentCard.
@@ -493,7 +557,12 @@ class A2AHttpClient:
             CircuitOpenError:      Circuit breaker is open.
         """
         params = _build_send_params(
-            message, skill_id, context_id, task_id, push_notification
+            message,
+            skill_id,
+            context_id,
+            task_id,
+            push_notification,
+            await self._resolved_wire_format(),
         )
 
         async with Tracer.span(
@@ -598,7 +667,12 @@ class A2AHttpClient:
             "id": str(uuid.uuid4()),
             "method": _METHOD_STREAM,
             "params": _build_send_params(
-                message, skill_id, context_id, task_id, push_notification
+                message,
+                skill_id,
+                context_id,
+                task_id,
+                push_notification,
+                await self._resolved_wire_format(),
             ),
         }
 

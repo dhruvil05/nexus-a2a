@@ -45,6 +45,7 @@ Agent A  ──HTTP/JSON-RPC──▶  Agent B  ──▶  Agent C
 - [Storage Backends](#storage-backends)
 - [Reliability](#reliability)
 - [Streaming & Webhooks](#streaming--webhooks)
+- [Files and structured data](#files-and-structured-data)
 - [Framework Adapters](#framework-adapters)
 - [Observability & CLI](#observability--cli)
 - [Dashboard](#dashboard)
@@ -1221,6 +1222,97 @@ is_valid = dispatcher.verify_signature(
 
 ---
 
+## Files and structured data
+
+New in 2.2: agents exchange files and structured data, not only text. A file
+travels inline (base64, up to 5 MiB by default) or as a URI, with a name, MIME
+type and size.
+
+```python
+from nexus_a2a import File, Message
+
+# Sending
+msg = Message.user_text("Summarise this contract").with_file("contract.pdf")
+msg = Message.user_text("Describe it").with_file(png_bytes, name="chart.png")
+msg = Message.user_text("Use this").with_file_uri("https://files.example.com/q3.csv")
+msg = Message.user_data({"query": "AI papers", "year": 2025})
+
+# Receiving, inside an agent's run()
+for f in task.latest_message().files():
+    print(f.name, f.mime_type, f.size, f.is_inline)
+    data = f.read_bytes()                 # inline files; size-checked before decoding
+payload = task.latest_message().data()    # the JSON parts, merged
+
+# Returning: a file, or text + data + files together
+return File(report_pdf, name="report.pdf", mime_type="application/pdf")
+return ["Here is the chart", File(png, name="chart.png"), {"rows": 42}]
+```
+
+**Files from other agents are untrusted.** nexus never fetches, opens,
+decompresses or displays one by itself.
+
+- **Limits.** Every inbound message is checked: at most 10 files, each at most
+  5 MiB decoded. Sizes are computed from the base64 length before anything is
+  decoded. Tune them, and optionally restrict MIME types or check them against
+  the bytes, in `nexus.toml`:
+
+  ```toml
+  [files]
+  max_file_bytes     = 5242880              # per inline file
+  max_files          = 10                   # per message
+  allowed_mime_types = ["image/*", "application/pdf", "text/csv"]   # empty = any
+  verify_mime        = true                 # PNG/JPEG/GIF/WebP/PDF/ZIP/gzip signatures
+  ```
+
+  In code, pass `SecurityMiddleware(file_limits=FileLimits(...))`. The
+  server's request-size limit (10 MiB by default) grows to fit one file at
+  `max_file_bytes`, unless you set `A2AServer(max_body_bytes=...)` or a
+  smaller `[security] max_payload_bytes`; then a warning says which files
+  would be refused.
+  `FileLimits(hook=...)` lets you plug in a scanner.
+- **Fetching a URI is your call.** `await f.fetch()` (or
+  `fetch_uri(uri, FetchPolicy(...))`) uses the same protection as webhooks:
+  - https only;
+  - every resolved address must be public, and the connection is pinned to
+    the vetted address;
+  - no redirects and no compressed bodies;
+  - a 25 MiB cap and an overall deadline.
+
+  `FetchPolicy(allow_http=True, allow_private=True)` is for local development
+  only.
+- **The dashboard** shows a file's name, type and size, and never its bytes in
+  the task view. With `show_content = true`, small PNG/JPEG/GIF/WebP images
+  get a preview, and other inline files a download served as an attachment.
+
+**Streaming.** Agents can `yield` text, dicts and `File`s. Each
+`artifact_chunk` event carries a `kind` (`text`, `data` or `file`), plus the
+structured value in `data` or `file`. `content` stays a string for 2.1
+clients; for an inline file it is the base64 (sent once, not repeated in
+`file`). Streamed files over 512 KiB omit their bytes (`bytes_omitted`, and
+`content` is the name): the whole file is in the finished task. Text tokens
+streamed before a file are joined into one text part in the finished task.
+
+**Interoperability.** nexus reads parts in both its own shape and the A2A
+specification's (`{"kind": "text" | "data" | "file", ...}`). By default it
+writes its own shape, which every 2.1 peer reads. To write the A2A shape for
+agents built on other A2A SDKs:
+
+- **Server:** `A2AServer(..., wire_format="a2a")` or `[agent] wire_format = "a2a"`.
+- **Client:** `A2AHttpClient(..., wire_format="a2a")`, or `"auto"` to follow
+  what a nexus peer's agent card advertises (cards from other SDKs don't say,
+  so use `"a2a"` for those).
+
+`wire_format` sets the shape of message parts. Task replies are still read in
+nexus's shape, and `artifact_chunk` events and webhook payloads keep it in
+every mode.
+
+Framework adapters list attached files in the input text. The Google ADK
+adapter passes inline files as native parts instead. It forwards file URIs
+only when you opt in (`forward_file_uris=True` with `allowed_uri_prefixes`),
+since Google would fetch `gs://` URIs with your project's credentials.
+
+---
+
 ## Framework Adapters
 
 Wrap existing agents from popular frameworks with zero changes to your existing code.
@@ -1435,7 +1527,10 @@ print(tracer.format_tree(trace))
 New in 2.1: a browser dashboard for a running agent. It shows what the agent is
 doing right now and lets you act on problems without a terminal.
 
-![nexus-a2a dashboard overview](https://raw.githubusercontent.com/dhruvil05/nexus-a2a/master/docs/images/dashboard-overview.jpg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/dhruvil05/nexus-a2a/master/docs/images/dashboard-overview-dark.jpg">
+  <img alt="nexus-a2a dashboard overview, with light and dark themes" src="https://raw.githubusercontent.com/dhruvil05/nexus-a2a/master/docs/images/dashboard-overview.jpg">
+</picture>
 
 | Page | Shows | Actions |
 |---|---|---|
@@ -1809,6 +1904,7 @@ and how to keep the old behaviour where that is safe.
 | **v1.0.0** | LangGraph/CrewAI/AutoGen/GoogleADK adapters, `RedisTaskStore`, `AuditLogger`, `MetricsCollector` |
 | **v1.1.0** | Task timeout watchdog, `InputHandler`, `DeadLetterQueue`, `CircuitBreaker`, `Tracer`, `CapabilityGuard` |
 | **v2.1.1** | Fixes from building a multi-agent app: `AgentRefusedError` for 401/403/413/429, `SqliteTaskStore` (`[storage] backend = "sqlite"`), `py.typed`, `RetryConfig(max_retries<1)` rejected, README auth example corrected |
+| **v2.2.0** | File support: inline and URI files with limits, MIME checks and SSRF-safe fetching; `with_file()`, `files()`, `data()`, `File` return values; typed streaming chunks; A2A part shape (`wire_format`); dashboard file previews; one-line dashboard setup |
 | **v2.1.0** | Browser dashboard on the ops server: live overview, agents, tasks (cancel/retry), issues (DLQ replay, security events), logs; `nexus dashboard`, `nexus dev --dashboard` |
 | **v2.0.0** | Security release: verified caller identity (per-caller keys, JWT `sub`, mTLS), task ownership, DNS-rebinding-safe webhooks with timestamped signatures, body/response size caps, unsecured public binds refused, the four 1.9 warnings now errors, dependencies cleared of known advisories |
 | **v1.9.0** | `nexus.toml` drives `nexus run` (`AgentRuntime`), `nexus verify`, `nexus dev`, live `GET /stream`, `/metrics` on agents, bounded task store; fixes the never-checked config secret, cards hiding their auth, and four CLI commands broken against real servers |

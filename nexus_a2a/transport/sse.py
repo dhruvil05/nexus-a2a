@@ -392,9 +392,26 @@ class SSEFormatter:
         )
 
     @staticmethod
-    def artifact_chunk(content: str, task_id: str, index: int = 0) -> str:
-        """Shortcut: emit one chunk of an artifact being built incrementally."""
-        return SSEFormatter.event(
-            StreamEventType.ARTIFACT_CHUNK,
-            {"content": content, "taskId": task_id, "index": index},
-        )
+    def artifact_chunk(
+        content: str,
+        task_id: str,
+        index: int = 0,
+        kind: str = "text",
+        extra: dict[str, Any] | None = None,
+    ) -> str:
+        """
+        Shortcut: emit one chunk of an artifact being built incrementally.
+
+        `kind` (2.2) is "text", "data" or "file"; `content` is always a string
+        so 2.1 clients keep working, and `extra` adds the structured value
+        ("data" or "file").
+        """
+        data: dict[str, Any] = {
+            "content": content,
+            "taskId": task_id,
+            "index": index,
+            "kind": kind,
+        }
+        if extra:
+            data.update(extra)
+        return SSEFormatter.event(StreamEventType.ARTIFACT_CHUNK, data)

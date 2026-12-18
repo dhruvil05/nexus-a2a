@@ -69,10 +69,25 @@ class GoogleADKAdapter(BaseAdapter):
         session_service: Any = None,
         user_id: str = "nexus-a2a-user",
         config: dict[str, Any] | None = None,
+        forward_file_uris: bool = False,
+        allowed_uri_prefixes: tuple[str, ...] = (),
     ) -> None:
+        """
+        Args (2.2):
+            forward_file_uris:    Pass file URIs from callers to Gemini as
+                file-data parts. Off by default: Google fetches gs:// and
+                Files API URIs with YOUR project's credentials, so a caller
+                could make the model read your private objects. When off,
+                URI files are only listed in the input text.
+            allowed_uri_prefixes: With forward_file_uris, only URIs starting
+                with one of these (e.g. "https://files.example.com/") are
+                forwarded. Empty = none.
+        """
         self._app_name = app_name
         self._session_service = session_service
         self._user_id = user_id
+        self._forward_file_uris = forward_file_uris
+        self._allowed_uri_prefixes = tuple(allowed_uri_prefixes)
         super().__init__(agent=agent, config=config)
 
     def validate(self) -> None:
@@ -94,13 +109,27 @@ class GoogleADKAdapter(BaseAdapter):
         Returns:
             AdapterResult with the agent's text reply.
         """
-        input_text = self.extract_input(task)
-        if not input_text:
+        # ADK takes inline files natively, as parts. URI files are passed
+        # only when the operator allowed them (see __init__); otherwise they
+        # are listed in the text like any other adapter does.
+        latest = task.latest_message()
+        files = latest.files() if latest is not None else []
+        input_files = [f for f in files if f.is_inline or self._may_forward(f.uri)]
+        withheld = [f for f in files if f not in input_files]
+        input_text = latest.text() if latest is not None else ""
+        if withheld:
+            from nexus_a2a.adapters.base import _describe_file
+
+            note = "[Attached files: " + "; ".join(map(_describe_file, withheld)) + "]"
+            input_text = f"{input_text}\n\n{note}" if input_text else note
+        if not input_text and not input_files:
             return self.make_error("Task has no message content to process.")
 
         try:
             runner, session_id = await self._build_runner(task.id)
-            output_text = await self._run_agent(runner, session_id, input_text)
+            output_text = await self._run_agent(
+                runner, session_id, input_text, input_files
+            )
         except Exception as exc:
             logger.error("GoogleADKAdapter error: %s", exc)
             raise self._wrap_exception(exc) from exc
@@ -150,11 +179,19 @@ class GoogleADKAdapter(BaseAdapter):
         )
         return runner, session_id
 
+    def _may_forward(self, uri: str | None) -> bool:
+        return bool(
+            uri
+            and self._forward_file_uris
+            and any(uri.startswith(prefix) for prefix in self._allowed_uri_prefixes)
+        )
+
     async def _run_agent(
         self,
         runner: Any,
         session_id: str,
         input_text: str,
+        files: list[Any] | None = None,
     ) -> str:
         """Stream ADK events and return the final response text."""
         # Either a google.genai Content or a plain dict, depending on which
@@ -163,10 +200,19 @@ class GoogleADKAdapter(BaseAdapter):
         try:
             from google.genai import types as genai_types
 
-            new_message = genai_types.Content(
-                role="user",
-                parts=[genai_types.Part(text=input_text)],
-            )
+            parts: list[Any] = [genai_types.Part(text=input_text)] if input_text else []
+            for file in files or []:
+                mime = file.mime_type or "application/octet-stream"
+                if file.is_inline:
+                    # Already within the server's FileLimits; decode at its
+                    # own size rather than a fixed default.
+                    data = file.read_bytes(max_bytes=file.size or 0)
+                    parts.append(genai_types.Part.from_bytes(data=data, mime_type=mime))
+                elif file.uri:
+                    parts.append(
+                        genai_types.Part.from_uri(file_uri=file.uri, mime_type=mime)
+                    )
+            new_message = genai_types.Content(role="user", parts=parts)
         except ImportError:
             # Fallback: build a plain dict if google-genai not available
             new_message = {"role": "user", "parts": [{"text": input_text}]}
