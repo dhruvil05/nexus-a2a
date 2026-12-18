@@ -247,8 +247,11 @@
     return ctx;
   }
 
-  function pageHead(title, ...extra) {
-    return el('div', { class: 'page-head' }, el('h1', null, title), el('span', { class: 'spacer' }), extra);
+  /** Page title, an optional one-line description, then right-aligned extras. */
+  function pageHead(title, sub, ...extra) {
+    return el('div', { class: 'page-head' },
+      el('div', { class: 'page-title' }, el('h1', null, title), sub ? el('p', { class: 'page-sub' }, sub) : null),
+      el('span', { class: 'spacer' }), extra);
   }
 
   async function retryTask(id) {
@@ -267,9 +270,7 @@
   // ===================================================================
   function showApp(on) {
     $('login').hidden = on;
-    $('view').hidden = !on;
-    $('nav').hidden = !on;
-    $('app-controls').hidden = !on;
+    $('shell').hidden = !on;
   }
 
   function enterApp() {
@@ -432,7 +433,7 @@
     const ctx = pageCtx();
     const stamp = el('span', { class: 'muted' });
     const body = el('div', null, loading());
-    view.append(pageHead('Overview', stamp), body);
+    view.append(pageHead('Overview', 'Live health, throughput and latency for this agent.', stamp), body);
     let busy = false;
 
     async function refresh() {
@@ -549,7 +550,7 @@
   function AgentsPage(view) {
     const ctx = pageCtx();
     const body = el('div', null, loading());
-    view.append(pageHead('Agents'), body);
+    view.append(pageHead('Agents', 'This agent\'s card and the peers it knows about.'), body);
 
     async function refresh() {
       try {
@@ -654,7 +655,7 @@
     skillIn.addEventListener('input', onType);
     qIn.addEventListener('input', onType);
 
-    view.append(pageHead('Tasks'),
+    view.append(pageHead('Tasks', 'Every task this agent has handled, newest first, updated live.'),
       el('div', { class: 'filters' },
         el('div', { class: 'field' }, el('label', { for: 'f-state' }, 'State'), stateSel),
         el('div', { class: 'field' }, el('label', { for: 'f-skill' }, 'Skill'), skillIn),
@@ -745,8 +746,8 @@
     const actions = el('div', { class: 'toolbar' });
     const body = el('div', null, loading());
     view.append(
-      el('p', null, el('a', { href: '#/tasks' }, '← All tasks')),
-      pageHead(['Task ', el('code', { class: 'muted title-id' }, id)], actions),
+      el('a', { href: '#/tasks', class: 'back-link' }, '← All tasks'),
+      pageHead('Task details', el('code', { class: 'title-id' }, id), actions),
       body);
 
     async function refresh() {
@@ -858,11 +859,41 @@
 
     function part(p) {
       p = p || {};
+      if (p.file) return filePart(p);
       let content;
       if (p.redacted) content = el('div', { class: 'part-hidden' }, `content hidden (${fmtNum(p.length)} chars)`);
       else if (p.content == null) content = el('div', { class: 'part-hidden' }, 'empty');
       else content = el('pre', null, typeof p.content === 'string' ? p.content : JSON.stringify(p.content, null, 2));
       return el('div', { class: 'part' }, el('div', { class: 'part-type' }, dash(p.type)), content);
+    }
+
+    // A file part: metadata only. Its bytes are fetched from our own API path
+    // (built here from the task id and a validated location), never from a
+    // URL in the data; links are shown as text, never followed.
+    function filePart(p) {
+      const f = p.file || {};
+      const meta = [
+        f.mime_type || 'unknown type',
+        f.size != null ? fmtSize(f.size) : null,
+        f.inline ? 'inline' : 'link',
+      ].filter(Boolean).join(' \u00b7 ');
+      const kids = [el('div', { class: 'file-name' }, f.name || '(unnamed file)'), el('div', { class: 'muted' }, meta)];
+      if (!f.inline && f.uri) kids.push(el('div', { class: 'muted' }, 'link: ' + f.uri));
+      const loc = typeof p.loc === 'string' && /^[ha]\d{1,6}\.\d{1,6}$/.test(p.loc) ? p.loc : null;
+      if (loc) {
+        const base = '/ui/api/tasks/' + encodeURIComponent(id) + '/files/' + loc;
+        if (p.preview) kids.push(el('img', { class: 'file-preview', src: base + '?preview=1', alt: f.name || 'image preview' }));
+        kids.push(el('a', { class: 'btn btn-sm', href: base, download: '' }, 'Download'));
+      } else if (p.redacted) {
+        kids.push(el('div', { class: 'part-hidden' }, 'content hidden'));
+      }
+      return el('div', { class: 'part' }, el('div', { class: 'part-type' }, 'file'), el('div', { class: 'file' }, kids));
+    }
+
+    function fmtSize(n) {
+      if (n < 1024) return n + ' B';
+      if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KiB';
+      return (n / (1024 * 1024)).toFixed(1) + ' MiB';
     }
 
     const soon = throttle(refresh, 1000);
@@ -900,7 +931,7 @@
       tabBtns[n].focus();
     });
     const panel = el('div', { id: 'issues-panel', role: 'tabpanel', tabindex: '0' }, loading());
-    view.append(pageHead('Issues', el('button', { type: 'button', class: 'btn', onclick: () => refresh() }, 'Refresh')), tablist, panel);
+    view.append(pageHead('Issues', 'Failed tasks, dead letters, security events and webhook failures.', el('button', { type: 'button', class: 'btn', onclick: () => refresh() }, 'Refresh')), tablist, panel);
 
     function select(key) {
       issuesTab = key;
@@ -1097,7 +1128,7 @@
       updateStatus();
     });
 
-    view.append(pageHead('Logs', status),
+    view.append(pageHead('Logs', 'Recent log lines from this process, streamed live.', status),
       el('div', { class: 'filters' },
         el('div', { class: 'field' }, el('label', { for: 'l-level' }, 'Minimum level'), levelSel),
         el('div', { class: 'field field-grow' }, el('label', { for: 'l-q' }, 'Search'), qIn),

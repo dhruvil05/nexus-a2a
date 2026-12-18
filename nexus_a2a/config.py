@@ -78,6 +78,14 @@ def _number(raw: dict[str, Any], key: str, default: float, path: str) -> float:
         raise ConfigError(f"'{key}' must be a number, got {value!r}", path) from exc
 
 
+def _wire_format(value: Any) -> str:
+    if value not in ("nexus", "a2a"):
+        raise ConfigError(
+            f"wire_format must be 'nexus' or 'a2a', got {value!r}", "agent.wire_format"
+        )
+    return str(value)
+
+
 class ConfigWarning(UserWarning):
     """A nexus.toml problem that does not stop the config from loading."""
 
@@ -86,7 +94,10 @@ class ConfigWarning(UserWarning):
 # setting, silently leaves it unset — so unknown keys are reported.
 KNOWN_KEYS: dict[str, frozenset[str]] = {
     "agent": frozenset(
-        {"name", "description", "version", "url", "streaming", "skills"}
+        {"name", "description", "version", "url", "streaming", "skills", "wire_format"}
+    ),
+    "files": frozenset(
+        {"max_file_bytes", "max_files", "allowed_mime_types", "verify_mime"}
     ),
     "network": frozenset({"agents"}),
     "reliability": frozenset(
@@ -187,6 +198,26 @@ class AgentConfig:
     url: str = "http://localhost:8000"
     streaming: bool = False
     skills: list[SkillConfig] = field(default_factory=list)
+    # How parts are written on the wire: "nexus" (default) or "a2a" (2.2).
+    wire_format: str = "nexus"
+
+
+@dataclass
+class FilesConfig:
+    """
+    [files] section (2.2) — limits on inbound file parts.
+
+    max_file_bytes:     Largest inline file, decoded. Default 5 MiB.
+    max_files:          Most file parts in one message. Default 10.
+    allowed_mime_types: Declared types accepted (patterns like "image/*").
+                        Empty = any.
+    verify_mime:        Check inline bytes against the declared type.
+    """
+
+    max_file_bytes: int = 5 * 1024 * 1024
+    max_files: int = 10
+    allowed_mime_types: list[str] = field(default_factory=list)
+    verify_mime: bool = False
 
 
 @dataclass
@@ -320,6 +351,7 @@ class NexusConfig:
     push: PushConfig = field(default_factory=PushConfig)
     ops: OpsConfig = field(default_factory=OpsConfig)
     dashboard: DashboardSectionConfig = field(default_factory=DashboardSectionConfig)
+    files: FilesConfig = field(default_factory=FilesConfig)
 
     # ── Factory methods ───────────────────────────────────────────────────────
 
@@ -400,6 +432,7 @@ class NexusConfig:
             push=cls._parse_push(raw.get("push", {})),
             ops=cls._parse_ops(raw.get("ops", {})),
             dashboard=cls._parse_dashboard(raw.get("dashboard", {})),
+            files=cls._parse_files(raw.get("files", {})),
         )
 
     @staticmethod
@@ -431,6 +464,30 @@ class NexusConfig:
             url=raw.get("url", "http://localhost:8000"),
             streaming=bool(raw.get("streaming", False)),
             skills=skills,
+            wire_format=_wire_format(raw.get("wire_format", "nexus")),
+        )
+
+    @staticmethod
+    def _parse_files(raw: dict[str, Any]) -> FilesConfig:
+        max_bytes = int(
+            _number(raw, "max_file_bytes", 5 * 1024 * 1024, "files.max_file_bytes")
+        )
+        if max_bytes <= 0:
+            raise ConfigError("max_file_bytes must be > 0", "files.max_file_bytes")
+        max_files = int(_number(raw, "max_files", 10, "files.max_files"))
+        if max_files < 0:
+            raise ConfigError("max_files must be >= 0", "files.max_files")
+        types = raw.get("allowed_mime_types", [])
+        if not isinstance(types, list) or not all(isinstance(t, str) for t in types):
+            raise ConfigError(
+                "allowed_mime_types must be a list of strings",
+                "files.allowed_mime_types",
+            )
+        return FilesConfig(
+            max_file_bytes=max_bytes,
+            max_files=max_files,
+            allowed_mime_types=types,
+            verify_mime=bool(raw.get("verify_mime", False)),
         )
 
     @staticmethod
@@ -960,6 +1017,8 @@ class NexusConfig:
                 ValidatorConfig(max_bytes=self.security.max_payload_bytes)
             )
 
+        from nexus_a2a.files import FileLimits
+
         return SecurityMiddleware(
             auth=auth,
             trust=trust,
@@ -967,6 +1026,12 @@ class NexusConfig:
             validator=validator,
             server_url=server_url if trust is not None else None,
             trust_warn_only=self.security.trust_mode == "warn",
+            file_limits=FileLimits(
+                max_file_bytes=self.files.max_file_bytes,
+                max_files=self.files.max_files,
+                allowed_mime_types=tuple(self.files.allowed_mime_types) or None,
+                verify_mime=self.files.verify_mime,
+            ),
         )
 
     def build_runtime(
@@ -1041,6 +1106,7 @@ class NexusConfig:
             ),
             push_store=push_store,
             allow_insecure=self.security.allow_insecure,
+            wire_format=self.agent.wire_format,
         )
 
         ops = None
@@ -1127,6 +1193,7 @@ class NexusConfig:
                 "version": self.agent.version,
                 "url": self.agent.url,
                 "streaming": self.agent.streaming,
+                "wire_format": self.agent.wire_format,
                 "skills": [
                     {
                         "id": s.id,
@@ -1181,6 +1248,12 @@ class NexusConfig:
                 "allow_remote": self.dashboard.allow_remote,
                 "allowed_hosts": list(self.dashboard.allowed_hosts),
                 "session_ttl_min": self.dashboard.session_ttl_min,
+            },
+            "files": {
+                "max_file_bytes": self.files.max_file_bytes,
+                "max_files": self.files.max_files,
+                "allowed_mime_types": list(self.files.allowed_mime_types),
+                "verify_mime": self.files.verify_mime,
             },
             "observability": {
                 "tracing": self.observability.tracing,

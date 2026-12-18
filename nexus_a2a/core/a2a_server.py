@@ -120,6 +120,7 @@ from nexus_a2a.decorators import get_card
 from nexus_a2a.models.agent import AgentCard
 from nexus_a2a.models.task import (
     Artifact,
+    FileContent,
     Message,
     NeedsInput,
     Part,
@@ -361,9 +362,32 @@ def _join_chunks(chunks: list[Any]) -> Any:
         return None
     if all(isinstance(c, str) for c in chunks):
         return "".join(chunks)
+    # 2.2: with files, the chunks become a multi-part artifact. Flatten
+    # yielded lists and join neighbouring text, so tokens streamed before a
+    # file make one text part, not one part per token.
+    flat = [piece for chunk in chunks for piece in _expand_output(chunk)]
+    if any(_is_file_item(piece) for piece in flat):
+        merged: list[Any] = []
+        for piece in flat:
+            if isinstance(piece, str) and merged and isinstance(merged[-1], str):
+                merged[-1] += piece
+            else:
+                merged.append(piece)
+        return merged[0] if len(merged) == 1 else merged
     if len(chunks) == 1:
         return chunks[0]
     return chunks
+
+
+def _is_file_item(item: Any) -> bool:
+    return isinstance(item, FileContent | bytes | bytearray | Part)
+
+
+def _expand_output(item: Any) -> list[Any]:
+    """A list that holds files is several parts; anything else is one."""
+    if isinstance(item, list | tuple) and any(_is_file_item(x) for x in item):
+        return [x for x in item if x is not None]
+    return [item]
 
 
 # ── JSON-RPC helpers ──────────────────────────────────────────────────────────
@@ -416,13 +440,19 @@ class A2AServer:
         log_level:    Uvicorn log level. Defaults to 'warning' (quiet).
         max_body_bytes: Largest request body accepted, enforced while the body
                       is read so an oversized one is never buffered whole.
-                      Default 10 MiB; a PayloadValidator's max_bytes, if
+                      Default: 10 MiB, or enough for one file at the
+                      security middleware's FileLimits.max_file_bytes when
+                      that is larger. A PayloadValidator's max_bytes, if
                       smaller, takes precedence.
         dashboard:    True (or a DashboardConfig) to also serve the browser
                       dashboard: start() then runs an ops server on
                       127.0.0.1:dashboard_port with the dashboard at /ui, and
                       stop() stops it. See `server.ops` / `server.dashboard`.
         dashboard_port: Port for that ops server. Default 9100.
+        wire_format:  How parts are written in responses (2.2): "nexus" (the
+                      default, what 2.1 peers read) or "a2a" (the A2A
+                      specification's part shape). Both are always accepted
+                      on input. Advertised on the agent card.
         admin_token:  Dashboard login token. Default: NEXUS_ADMIN_TOKEN, else
                       one is generated and printed when the server starts.
 
@@ -445,15 +475,18 @@ class A2AServer:
         push_store: AbstractPushStore | None = None,
         stream_heartbeat: float = _DEFAULT_HEARTBEAT_SEC,
         allow_insecure: bool = False,
-        max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+        max_body_bytes: int | None = None,
         dashboard: bool | DashboardConfig = False,
         dashboard_port: int | None = None,
         admin_token: str | None = None,
+        wire_format: str = "nexus",
     ) -> None:
-        if max_body_bytes <= 0:
+        if max_body_bytes is not None and max_body_bytes <= 0:
             raise ValueError(f"max_body_bytes must be > 0, got {max_body_bytes}")
         self._agent_instance, self._card = self._resolve_agent(agent)
-        self.max_body_bytes = max_body_bytes
+        from nexus_a2a.models.wire import check_wire_format
+
+        self.wire_format = check_wire_format(wire_format)
 
         card_host, card_port = _split_url(str(self._card.url))
         self.host = host or card_host or "0.0.0.0"
@@ -477,6 +510,7 @@ class A2AServer:
         # EventHub). None costs nothing.
         self.event_hub: EventHub | None = None
         self.security = security or SecurityMiddleware()
+        self.max_body_bytes = _body_cap(max_body_bytes, self.security)
         self._watchers = _TaskWatchers()
         self._stream_heartbeat = stream_heartbeat
         self.allow_insecure = allow_insecure
@@ -744,6 +778,11 @@ class A2AServer:
         """GET /.well-known/agent-card.json — the discovery document."""
         data = self._card.to_well_known_dict()
         data["url"] = self.public_url
+        # 2.2: this server accepts file parts and writes parts in this shape.
+        capabilities = data.setdefault("capabilities", {})
+        if isinstance(capabilities, dict):
+            capabilities["files"] = True
+            capabilities["wireFormat"] = self.wire_format
 
         # Advertise the auth this server actually ENFORCES. The decorator's
         # card defaults to scheme "none", so an agent secured through
@@ -923,6 +962,13 @@ class A2AServer:
         if chain and _accepts_kwarg(self.security.authorize, "peer_cert_chain"):
             kwargs["peer_cert_chain"] = list(chain)
         return await self.security.authorize(dict(request.headers), **kwargs)
+
+    def _task_out(self, task: Task) -> dict[str, Any]:
+        """A task as this server writes it, in its wire format."""
+        from nexus_a2a.models.wire import to_wire
+
+        result: dict[str, Any] = to_wire(_task_dict(task), self.wire_format)
+        return result
 
     def _body_limit(self) -> int:
         limit = self.max_body_bytes
@@ -1268,9 +1314,9 @@ class A2AServer:
         if resumed:
             # A suspended coroutine was woken; the request holding it finishes
             # the task. Report the current state rather than running it twice.
-            return _rpc_result(rpc_id, _task_dict(task))
+            return _rpc_result(rpc_id, self._task_out(task))
 
-        return _rpc_result(rpc_id, _task_dict(await self._execute(task)))
+        return _rpc_result(rpc_id, self._task_out(await self._execute(task)))
 
     async def _execute(self, task: Task) -> Task:
         """
@@ -1366,12 +1412,7 @@ class A2AServer:
             return
         for index, artifact in enumerate(task.artifacts):
             for part in artifact.parts:
-                self._watchers.publish(
-                    task.id,
-                    SSEFormatter.artifact_chunk(
-                        _chunk_text(part.content), task.id, index=index
-                    ),
-                )
+                self._watchers.publish(task.id, _chunk_event(part, task.id, index))
         if isinstance(output, NeedsInput):
             self._watchers.publish(
                 task.id,
@@ -1428,7 +1469,7 @@ class A2AServer:
         assert task is not None
 
         if resumed:
-            return _rpc_result(rpc_id, _task_dict(task))
+            return _rpc_result(rpc_id, self._task_out(task))
 
         return StreamingResponse(
             self._stream_task(task),
@@ -1457,7 +1498,7 @@ class A2AServer:
 
     async def _run_stream(self, task: Task) -> AsyncIterator[str]:
         """Run the agent and yield SSE lines for each stage of the task."""
-        yield SSEFormatter.event(StreamEventType.TASK_CREATED, _task_dict(task))
+        yield SSEFormatter.event(StreamEventType.TASK_CREATED, self._task_out(task))
 
         gen = streaming_callable(self._agent_instance)
         chunks: list[Any] = []
@@ -1472,17 +1513,17 @@ class A2AServer:
                         output = chunk
                         break
                     chunks.append(chunk)
-                    yield SSEFormatter.artifact_chunk(
-                        _chunk_text(chunk), task.id, index=index
-                    )
-                    index += 1
+                    for piece in _expand_output(chunk):
+                        yield _chunk_event(piece, task.id, index)
+                        index += 1
                 else:
                     output = _join_chunks(chunks)
             else:
                 # Non-streaming agent: one chunk carrying the whole output.
                 output = await self._agent_instance.run(task)
                 if output is not None and not isinstance(output, NeedsInput):
-                    yield SSEFormatter.artifact_chunk(_chunk_text(output), task.id)
+                    for index, piece in enumerate(_expand_output(output)):
+                        yield _chunk_event(piece, task.id, index)
 
         except Exception as exc:  # noqa: BLE001 - agent code is untrusted
             logger.exception(
@@ -1563,13 +1604,11 @@ class A2AServer:
                         yield line
                 else:
                     yield SSEFormatter.event(
-                        StreamEventType.TASK_CREATED, _task_dict(task)
+                        StreamEventType.TASK_CREATED, self._task_out(task)
                     )
                     for index, artifact in enumerate(task.artifacts):
                         for part in artifact.parts:
-                            yield SSEFormatter.artifact_chunk(
-                                _chunk_text(part.content), task.id, index=index
-                            )
+                            yield _chunk_event(part, task.id, index)
 
                 if not running:
                     yield SSEFormatter.task_status(_state_value(task.state), task.id)
@@ -1642,7 +1681,7 @@ class A2AServer:
         task = await self._get_owned(task_id, owner)
         if task is None:
             return _rpc_error(rpc_id, ERR_TASK_NOT_FOUND, f"Task not found: {task_id}")
-        return _rpc_result(rpc_id, _task_dict(task))
+        return _rpc_result(rpc_id, self._task_out(task))
 
     async def _rpc_cancel(
         self, rpc_id: Any, params: dict[str, Any], owner: str | None = None
@@ -1662,7 +1701,7 @@ class A2AServer:
             # a cancelled task the caller would then act on.
             return _rpc_error(rpc_id, ERR_INVALID_REQUEST, str(exc))
         await self._notify(task, "task_cancelled")
-        return _rpc_result(rpc_id, _task_dict(task))
+        return _rpc_result(rpc_id, self._task_out(task))
 
     # ── Result handling ───────────────────────────────────────────────────────
 
@@ -1831,6 +1870,102 @@ def _state_value(state: Any) -> str:
     return state.value if isinstance(state, TaskState) else str(state)
 
 
+# File bytes larger than this are left out of a streamed chunk (the whole
+# file is in the finished task's artifact): an SSE line holds the event, and
+# clients cap lines at 1 MiB by default.
+_MAX_STREAMED_FILE_BYTES = 512 * 1024
+
+
+def _body_cap(explicit: int | None, security: SecurityMiddleware) -> int:
+    """
+    The request-body limit. By default it grows to fit one file at the
+    configured per-file limit (base64 adds a third, plus room for the rest
+    of the request), so raising [files] max_file_bytes alone is enough.
+    """
+    limits = getattr(security, "file_limits", None)
+    max_file = int(getattr(limits, "max_file_bytes", 0) or 0)
+    needed = -(-max_file // 3) * 4 + 1024 * 1024 if max_file else 0
+    cap = explicit if explicit is not None else max(DEFAULT_MAX_BODY_BYTES, needed)
+    validator = getattr(security, "validator", None)
+    effective = min(cap, validator.max_bytes) if validator is not None else cap
+    if needed and effective < needed:
+        logger.warning(
+            "Inline files up to %s bytes need request bodies of about %s bytes, "
+            "but the limit is %s bytes (max_body_bytes or the payload "
+            "validator's max_bytes); raise it or such files are refused.",
+            f"{max_file:,}",
+            f"{needed:,}",
+            f"{effective:,}",
+        )
+    return cap
+
+
+def _as_part(item: Any) -> Part:
+    """One element of an agent's output as a Part."""
+    if isinstance(item, Part):
+        return item
+    if isinstance(item, FileContent):
+        return Part.from_file(item)
+    if isinstance(item, bytes | bytearray):
+        return Part.from_file(FileContent.from_bytes(bytes(item)))
+    if isinstance(item, str):
+        return Part(type=PartType.TEXT, content=item)
+    if isinstance(item, dict | list):
+        return Part(type=PartType.JSON, content=item)
+    return Part(type=PartType.TEXT, content=str(item))
+
+
+def _chunk_event(chunk: Any, task_id: str, index: int) -> str:
+    """
+    One artifact_chunk SSE event, typed by `kind` (2.2).
+
+    `content` stays a string, as 2.1 clients read it: the text, the JSON of
+    a data chunk, a file's URI, or an inline file's base64 (up to
+    _MAX_STREAMED_FILE_BYTES; above it, the file's name). Data chunks add
+    `data`; file chunks add `file`, the metadata, without the bytes, which
+    are sent once, in `content`, as in a serialised Part.
+    """
+    if isinstance(chunk, FileContent | bytes | bytearray) or (
+        isinstance(chunk, Part) and chunk.type == PartType.FILE
+    ):
+        part = _as_part(chunk)
+        file = part.file
+        if file is None:  # a 2.1 file part with an opaque content string
+            return SSEFormatter.artifact_chunk(
+                _chunk_text(part.content), task_id, index=index, kind="file"
+            )
+        info = file.model_dump(mode="json", exclude_none=True)
+        info.pop("bytes", None)
+        too_big = file.bytes is not None and (file.size or 0) > _MAX_STREAMED_FILE_BYTES
+        if file.bytes is not None:
+            info["inline"] = True
+        if too_big:
+            info["bytes_omitted"] = True
+        # `content` is what 2.1 clients read: the URI, or the base64 as 2.1
+        # sent it (when it fits), else the name.
+        if file.uri is not None:
+            label = file.uri
+        elif not too_big and file.bytes is not None:
+            label = file.bytes
+        else:
+            label = file.name or "file"
+        return SSEFormatter.artifact_chunk(
+            label, task_id, index=index, kind="file", extra={"file": info}
+        )
+    if isinstance(chunk, Part):
+        if chunk.type == PartType.JSON:
+            chunk = chunk.content
+        else:
+            return SSEFormatter.artifact_chunk(
+                _chunk_text(chunk.content), task_id, index=index
+            )
+    if isinstance(chunk, dict | list):
+        return SSEFormatter.artifact_chunk(
+            _chunk_text(chunk), task_id, index=index, kind="data", extra={"data": chunk}
+        )
+    return SSEFormatter.artifact_chunk(_chunk_text(chunk), task_id, index=index)
+
+
 def _chunk_text(chunk: Any) -> str:
     """
     Render one streamed chunk as text for an artifact_chunk event.
@@ -1893,6 +2028,15 @@ def _interpret_output(
             None,
             None,
         )
+
+    # 2.2: files, and lists that mix text, data and files.
+    if isinstance(output, FileContent | bytes | bytearray | Part):
+        return Artifact(name="result", parts=[_as_part(output)]), None, None
+
+    if isinstance(output, list | tuple) and any(_is_file_item(i) for i in output):
+        parts = [_as_part(item) for item in output if item is not None]
+        if parts:
+            return Artifact(name="result", parts=parts), None, None
 
     if isinstance(output, (dict, list)):
         return (

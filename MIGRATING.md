@@ -1,5 +1,31 @@
 # Migrating
 
+## 2.1 → 2.2
+
+Nothing to change for text-only agents. If you already sent files:
+
+| You did in 2.1 | In 2.2 |
+| --- | --- |
+| `Part(type=FILE, content="https://…")` | Still works. It is loaded as `file.uri`, and `content` still returns the URL. |
+| Base64 in a file part's `content` | Still works, and is loaded as `file.bytes`. Line-wrapped base64 (`base64.encodebytes`, MIME) is accepted. Over 5 MiB, raise `[files] max_file_bytes` (the request-size limit follows it), or send a URI. |
+| Other strings in a file part's `content` (an id, an `s3:` path, a sentence…) | **Refused with HTTP 400** by servers: nothing could check their size or type. Send a URI (`with_file_uri()`) or the bytes (`with_file()`), or use a text/JSON part for an identifier. Such parts still load, unchanged, in your own code; only inbound messages are checked. An id that happens to be valid base64 (`abcd1234`) cannot be told apart from bytes and is read as a file. |
+| Different `mime_type` on the part and in `file` | Refused: send one type. |
+| Returning a `list` from `run()` | Unchanged (one JSON part), unless it contains `File`s or `bytes`. Those become a multi-part artifact. |
+| Reading `artifact_chunk` `content` | Unchanged. New `kind`, `data` and `file` fields carry structured chunks. |
+
+Agents built on other A2A SDKs: set `wire_format = "a2a"` on the side that
+talks to them. This changes the shape of message parts (`kind` instead of
+`type`); it does not make nexus a general A2A client, since task replies are
+still read in nexus's shape. `"auto"` on a client picks `"a2a"` only for
+nexus servers that advertise it, so set `"a2a"` explicitly for other SDKs.
+Streamed `artifact_chunk` events and webhook payloads keep nexus's shape in
+every mode.
+
+Google ADK: inline files reach Gemini as native parts. File **URIs** from
+callers are not forwarded unless you opt in, because Google fetches `gs://`
+and Files API URIs with your project's credentials:
+`GoogleADKAdapter(agent, forward_file_uris=True, allowed_uri_prefixes=("https://files.example.com/",))`.
+
 ## 2.0 → 2.1
 
 Nothing to change: 2.1 only adds things, and the dashboard is off unless

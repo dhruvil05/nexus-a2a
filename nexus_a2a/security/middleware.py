@@ -178,6 +178,9 @@ class SecurityMiddleware:
                         overwrites the header; otherwise it can be forged.
                         The ASGI 'tls' extension is used when the server
                         provides it.
+        file_limits:    FileLimits for inbound file parts (2.2). Default:
+                        5 MiB per inline file, 10 files per message, any
+                        MIME type.
         client_ip_header: Header holding the real client address when the
                         server sits behind a reverse proxy, e.g.
                         "X-Forwarded-For" (its LAST entry is used: the one your
@@ -202,6 +205,7 @@ class SecurityMiddleware:
         client_ip_header: str | None = None,
         mtls: Any = None,
         client_cert_header: str | None = None,
+        file_limits: Any = None,
     ) -> None:
         if trust is not None and not server_url:
             raise ValueError(
@@ -220,6 +224,11 @@ class SecurityMiddleware:
         self.client_ip_header = client_ip_header
         self.mtls = mtls
         self.client_cert_header = client_cert_header
+        from nexus_a2a.files import FileLimits
+
+        # Limits on inbound file parts; the defaults apply even with no
+        # PayloadValidator (5 MiB per inline file, 10 files per message).
+        self.file_limits: FileLimits = file_limits or FileLimits()
 
     # ── Introspection ─────────────────────────────────────────────────────────
 
@@ -371,8 +380,15 @@ class SecurityMiddleware:
             ValidationError_: Payload is malformed or violates a limit.
         """
         if self.validator is None:
-            return Message.model_validate(raw_message)
-        return self.validator.validate_dict(raw_message)
+            message = Message.model_validate(raw_message)
+        else:
+            message = self.validator.validate_dict(raw_message)
+        # File parts (2.2) are always checked: sizes from the base64 length,
+        # before anything is decoded.
+        from nexus_a2a.files import check_file_parts
+
+        check_file_parts(message, self.file_limits)
+        return message
 
     # ── Internals ─────────────────────────────────────────────────────────────
 

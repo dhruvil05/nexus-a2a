@@ -7,12 +7,98 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
-## [Unreleased]
+## [2.2.0] — Files — 2026-12-18
 
-Make the dashboard easier to turn on. Only additions: nothing that worked
-before behaves differently.
+Files and structured data become first-class message content, and the
+dashboard becomes easier to turn on. Code that worked in 2.1 keeps working.
+The one exception is that inbound file parts are now size-limited (see
+Changed).
 
-### Added
+### Added — files
+
+- **`FileContent`** (and the `File` shorthand): a file as inline base64 or a
+  URI, never both, with name, MIME type and size. Names are sanitised, and
+  sizes are computed, not trusted.
+- **Helpers:** `Message.with_file()` (bytes, a path or a `FileContent`),
+  `with_file_uri()`, `with_data()`, `Message.user_data()`, and `files()` /
+  `data()` on `Message` and `Artifact`. `FileContent.read_bytes()` is
+  size-checked before decoding.
+- **Return values:** an agent may return a `File`, `bytes`, or a list mixing
+  text, dicts and files. Each becomes a multi-part artifact. Lists without
+  files keep their 2.1 meaning (one JSON part).
+- **Inbound limits:** `FileLimits` (10 files per message, 5 MiB per inline
+  file; optional MIME allow-list, signature check and scanner hook). Applied
+  to every message by `SecurityMiddleware`, and configured with `[files]` in
+  `nexus.toml`.
+- **Safe fetching:** `fetch_uri()` / `FileContent.fetch()` under
+  `FetchPolicy`, reusing the webhook address policy: https only, public
+  addresses only and pinned, no redirects, no compressed bodies, a byte cap
+  and a deadline.
+- **Typed streaming:** `artifact_chunk` events carry `kind`, plus `data` or
+  `file`. `content` stays a string for 2.1 clients (an inline file's base64
+  is sent once, there). Streamed files over 512 KiB omit their bytes. A
+  non-streaming agent's list output streams as one chunk per part, and text
+  tokens streamed before a file join into one text part.
+- **A2A part shape:**
+  - Both shapes are read everywhere.
+  - Writing is chosen with `A2AServer(wire_format=...)`, `[agent] wire_format`,
+    or `A2AHttpClient(wire_format="nexus" | "a2a" | "auto")`. It applies to
+    message parts; `artifact_chunk` events and webhook payloads keep nexus's
+    shape. `"auto"` reads the card once (one attempt, outside the circuit
+    breaker) and asks again after a failed read.
+  - The agent card advertises `capabilities.files` and `capabilities.wireFormat`.
+- **Dashboard:**
+  - File parts show name, type and size, and never their bytes in the task
+    view. URIs are redacted to their host.
+  - With `show_content = true`, `GET /ui/api/tasks/{id}/files/{loc}` serves
+    inline files: PNG/JPEG/GIF/WebP previews up to 2 MiB, and everything else
+    (SVG included) as an `application/octet-stream` attachment. Both carry a
+    sandbox CSP and nosniff.
+- **Adapters:** the input text lists attached files (metadata only). The
+  Google ADK adapter passes inline files as native parts. It forwards file
+  URIs only with `forward_file_uris=True` and a matching
+  `allowed_uri_prefixes` entry, because Google fetches `gs://` and Files API
+  URIs with the operator's credentials.
+
+### Changed
+
+- **Inbound file parts are checked.** A message with more than 10 file parts,
+  or an inline file over 5 MiB, is refused with HTTP 400. A 2.1 file part
+  whose `content` held base64 over 5 MiB now needs `[files] max_file_bytes`
+  raised. The request-size limit grows with it unless `max_body_bytes` is
+  set explicitly.
+- **File parts serialise a `file` object** next to the 2.1 `content` /
+  `mime_type` fields. Inline bytes are sent once, inside `content`. Text and
+  JSON parts are unchanged on the wire.
+- **File parts whose `content` is neither a URI nor base64 are refused**
+  (HTTP 400) on inbound messages: their size and type could not be checked.
+  Line-wrapped base64 from 2.1 senders is accepted and checked like any
+  other file. Other strings are never rewritten.
+- **A part's `mime_type` and its file's `mime_type` must agree.** File URIs are
+  capped at 8,192 characters, MIME types at 255, names at 1,024. Control
+  characters are refused in URIs and MIME types. Invisible format characters
+  (such as right-to-left overrides) are stripped from names.
+- **MIME types guessed from file names** use Python's built-in table only, so
+  they are the same on every platform (the Windows registry is not consulted).
+
+### Security
+
+An independent review of the file feature before release confirmed these
+issues, each with a working exploit, and all are fixed:
+
+- the ADK adapter forwarding caller URIs to Gemini;
+- loosely encoded 2.1 file parts skipping every `FileLimits` check, including
+  the scanner hook;
+- part and file MIME types disagreeing;
+- unbounded URI and MIME type lengths, a CPU and log-size cost;
+- invalid A2A output for opaque parts;
+- right-to-left overrides in names;
+- base64 with a trailing newline;
+- malformed URIs raising the wrong error.
+
+Each has a regression test in `tests/test_files.py`.
+
+### Added — dashboard setup
 
 - **`[dashboard] enabled = true` is enough on its own.**
   - Without `[ops] port`, the ops server starts on `127.0.0.1:9100`.
@@ -29,6 +115,25 @@ before behaves differently.
   `[dashboard] enabled` is set. It no longer falls back to the agent's own
   URL, where no dashboard is served.
 - A dashboard screenshot in the README.
+
+### Changed — dashboard design
+
+- **Redesigned dashboard UI.**
+  - A sidebar layout on desktop; on phones and tablets it becomes a compact
+    top bar with scrolling navigation.
+  - One design system for colour, type, spacing, radius and motion, used by
+    every page and component.
+  - **Light and dark themes** with a switcher (System / Light / Dark). The
+    choice is remembered in the browser and applied before the first paint,
+    and "System" follows the OS setting live.
+  - No features changed. Everything still loads from the dashboard itself,
+    under the same strict Content-Security-Policy: no web fonts, no inline
+    scripts or styles. `prefers-reduced-motion` is respected.
+- **Dashboard details.** Downloads keep non-ASCII file names
+  (`filename*=UTF-8''…`). Static files are served with fixed content types,
+  so a Windows registry that maps `.js` to `text/plain` cannot block the
+  scripts. The live-status text stays available to screen readers on phones.
+- **Python 3.13** is supported and tested in CI.
 
 ## [2.1.1] — 2026-11-14
 

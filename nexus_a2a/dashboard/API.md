@@ -86,7 +86,7 @@ frame-ancestors 'none'; base-uri 'none'; form-action 'self'`. So: no inline
 
 ### `GET /ui/api/session`  (no auth needed)
 ```json
-{ "authenticated": false, "csrf": null, "agent": "EchoAgent", "version": "2.1.1",
+{ "authenticated": false, "csrf": null, "agent": "EchoAgent", "version": "2.2.0",
   "allow_replay": true, "show_content": false }
 ```
 
@@ -102,7 +102,7 @@ frame-ancestors 'none'; base-uri 'none'; form-action 'self'`. So: no inline
 ```jsonc
 {
   "agent": { "name": "EchoAgent", "url": "http://127.0.0.1:8001", "version": "1.0.0" },
-  "nexus_version": "2.1.1",
+  "nexus_version": "2.2.0",
   "uptime_seconds": 3600.5,
   "health": { "store": "ok|error", "registry": "ok|no_agents|degraded" },
   "tasks": {
@@ -166,6 +166,24 @@ All filters optional. `q` matches id, owner, skill or error (case-insensitive).
 ```
 404 when unknown. With `show_content=false` every Part has `content: null,
 redacted: true` (type and length kept).
+
+File parts (2.2) never include their bytes or full URI here:
+
+```jsonc
+{ "type": "file", "content": null, "length": 48213, "redacted": true,
+  "file": { "name": "report.pdf", "mime_type": "application/pdf", "size": 48213,
+            "inline": true, "uri": null /* or "https://host/***" */ },
+  "loc": "h0.1" | null,      // set when show_content=true and the file is inline
+  "preview": false }         // true for PNG/JPEG/GIF/WebP up to 2 MiB
+```
+
+### `GET /ui/api/tasks/{id}/files/{loc}`  (needs `show_content`)
+One inline file by location: `h<message>.<part>` (history) or
+`a<artifact>.<part>`. Add `?preview=1` for a previewable image: it is sent
+with its image type and `Content-Disposition: inline`. Everything else is sent
+as `application/octet-stream` with `Content-Disposition: attachment`. Both
+carry `Content-Security-Policy: default-src 'none'; sandbox` and `nosniff`.
+403 when `show_content` is off, 404 when there is no inline file at `loc`.
 
 ### `POST /ui/api/tasks/{id}/cancel`  (CSRF)
 200 `{"task": TaskSummary}`; 409 `{"error": ...}` when already finished.
